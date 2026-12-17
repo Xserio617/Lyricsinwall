@@ -1,0 +1,1462 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Settings</title>
+<style>
+  :root {
+    --bg: #f7f7f5;
+    --fg: #1b1b1a;
+    --muted: #6d6d69;
+    --faint: #a3a39e;
+    --line: rgba(0, 0, 0, 0.08);
+    --field: #ffffff;
+    --field-line: rgba(0, 0, 0, 0.14);
+    --stage: #2b2c2e;
+    --live: #2f9e55;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1c1c1c;
+      --fg: #ecece9;
+      --muted: #9b9b96;
+      --faint: #66665f;
+      --line: rgba(255, 255, 255, 0.08);
+      --field: #262626;
+      --field-line: rgba(255, 255, 255, 0.12);
+      --stage: #111213;
+      --live: #3fb969;
+      color-scheme: dark;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font: 13px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* --- Now playing --- */
+  .now {
+    padding: 14px 20px 12px;
+    display: grid;
+    grid-template-columns: auto 1fr;
+    column-gap: 10px;
+    align-items: baseline;
+  }
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--faint);
+    transform: translateY(-1px);
+  }
+  .dot.live { background: var(--live); }
+  .now-title {
+    font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .now-sub {
+    grid-column: 2;
+    color: var(--muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  /* --- Preview --- */
+  .stage {
+    margin: 0 20px;
+    height: 128px;
+    border-radius: 6px;
+    background: var(--stage);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 6px;
+    overflow: hidden;
+  }
+  .stage p {
+    margin: 0;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+  }
+  #pv-line { -webkit-line-clamp: 2; line-height: 1.25; }
+  #pv-next { -webkit-line-clamp: 1; line-height: 1.3; }
+
+  /* --- Sections --- */
+  main { flex: 1; overflow-y: auto; padding: 6px 0 8px; }
+  main::-webkit-scrollbar { width: 10px; }
+  main::-webkit-scrollbar-thumb {
+    background: var(--line); border: 3px solid var(--bg); border-radius: 6px;
+  }
+  section { padding: 0 20px; }
+  h2 {
+    margin: 18px 0 2px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .row {
+    display: grid;
+    grid-template-columns: 112px 1fr;
+    align-items: center;
+    gap: 12px;
+    min-height: 40px;
+    border-bottom: 1px solid var(--line);
+  }
+  .row:last-child { border-bottom: 0; }
+  .row > label { color: var(--fg); }
+  .row.off > * { opacity: 0.4; pointer-events: none; }
+  .row[hidden] { display: none; }
+  .ctl { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .val {
+    width: 52px; text-align: right; flex: none;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Slider */
+  input[type=range] {
+    -webkit-appearance: none; appearance: none;
+    flex: 1; min-width: 0; height: 20px; margin: 0;
+    background: transparent; cursor: pointer;
+  }
+  input[type=range]::-webkit-slider-runnable-track {
+    height: 2px; border-radius: 1px;
+    background: linear-gradient(to right, var(--fg) var(--p, 50%), var(--field-line) var(--p, 50%));
+  }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 12px; height: 12px; border-radius: 50%;
+    margin-top: -5px;
+    background: var(--fg);
+    border: 0;
+    box-shadow: 0 0 0 3px var(--bg);
+  }
+  input[type=range]:focus-visible { outline: none; }
+  input[type=range]:focus-visible::-webkit-slider-thumb { outline: 1px solid var(--fg); outline-offset: 1px; }
+
+  /* Select box */
+  select {
+    -webkit-appearance: none; appearance: none;
+    width: 100%; height: 28px;
+    padding: 0 28px 0 9px;
+    font: inherit; color: var(--fg);
+    background: var(--field);
+    border: 1px solid var(--field-line);
+    border-radius: 5px;
+    background-image:
+      linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+      linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position: calc(100% - 14px) 12px, calc(100% - 10px) 12px;
+    background-size: 4px 4px;
+    background-repeat: no-repeat;
+  }
+  select:focus { outline: 1px solid var(--fg); outline-offset: -1px; }
+
+  /* Font picker: a sample written in each font instead of its name */
+  .font-btn {
+    width: 100%; height: 34px;
+    padding: 0 28px 0 10px;
+    color: var(--fg); text-align: left;
+    background: var(--field);
+    border: 1px solid var(--field-line);
+    border-radius: 5px;
+    background-image:
+      linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+      linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position: calc(100% - 14px) 15px, calc(100% - 10px) 15px;
+    background-size: 4px 4px;
+    background-repeat: no-repeat;
+    font-size: 18px; line-height: 1;
+    white-space: nowrap; overflow: hidden; text-overflow: clip;
+    cursor: pointer;
+  }
+  .font-btn:focus-visible { outline: 1px solid var(--fg); outline-offset: -1px; }
+  .font-list {
+    position: fixed; z-index: 10; outline: none;
+    max-height: 320px; overflow-y: auto;
+    padding: 4px;
+    background: var(--field);
+    border: 1px solid var(--field-line);
+    border-radius: 6px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  }
+  .font-list[hidden] { display: none; }
+  .font-opt {
+    padding: 6px 8px;
+    border-radius: 4px;
+    font-size: 18px; line-height: 1.25;
+    white-space: nowrap; overflow: hidden;
+    cursor: pointer;
+  }
+  .font-opt:hover, .font-opt.active { background: var(--line); }
+  .font-opt[aria-selected=true] { box-shadow: inset 2px 0 0 var(--fg); }
+
+  /* Segmented control */
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--field-line);
+    border-radius: 5px;
+    overflow: hidden;
+  }
+  .seg button {
+    font: inherit; color: var(--fg);
+    background: var(--field);
+    border: 0; border-right: 1px solid var(--field-line);
+    height: 26px; padding: 0 11px;
+    cursor: pointer;
+  }
+  .seg button:last-child { border-right: 0; }
+  .seg button[aria-pressed=true] { background: var(--fg); color: var(--bg); }
+
+  /* Color palette */
+  .palette { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .chip {
+    width: 24px; height: 24px; border-radius: 50%;
+    border: 1px solid var(--field-line);
+    padding: 0; cursor: pointer; flex: none;
+  }
+  .chip[aria-expanded=true] { outline: 1.5px solid var(--fg); outline-offset: 2px; }
+  .chip.add {
+    background: none;
+    border: 1px dashed var(--muted);
+    color: var(--muted);
+    font: 16px/1 "Segoe UI", sans-serif;
+  }
+  .chip.add:hover { color: var(--fg); border-color: var(--fg); }
+  .hex { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  /* Color picker (popup) */
+  .picker {
+    position: fixed; z-index: 10;
+    width: 236px;
+    padding: 10px;
+    background: var(--field);
+    border: 1px solid var(--field-line);
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    display: grid; gap: 10px;
+  }
+  .picker[hidden] { display: none; }
+  .sv {
+    position: relative;
+    height: 140px; border-radius: 5px;
+    background:
+      linear-gradient(to top, #000, transparent),
+      linear-gradient(to right, #fff, transparent),
+      var(--hue, red);
+    cursor: crosshair; touch-action: none;
+  }
+  .sv i {
+    position: absolute; width: 12px; height: 12px; margin: -6px 0 0 -6px;
+    border-radius: 50%; border: 2px solid #fff;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+    pointer-events: none;
+  }
+  input.hue {
+    width: 100%;
+    background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00) !important;
+    height: 10px; border-radius: 5px;
+  }
+  .picker-row { display: flex; gap: 6px; align-items: center; }
+  .picker-row input[type=text] {
+    width: 82px; height: 26px; padding: 0 7px;
+    font: inherit; color: var(--fg); font-variant-numeric: tabular-nums;
+    background: var(--bg);
+    border: 1px solid var(--field-line); border-radius: 4px;
+  }
+  .picker-row input[type=text]:focus { outline: 1px solid var(--fg); outline-offset: -1px; }
+  .picker .presets { display: flex; justify-content: space-between; }
+  .picker .presets button {
+    width: 18px; height: 18px; border-radius: 50%; padding: 0; cursor: pointer;
+    border: 1px solid var(--field-line);
+  }
+  .picker .link { margin-left: auto; }
+  .picker .link[disabled] { opacity: 0.35; pointer-events: none; }
+
+  @keyframes flow { from { background-position: 0 0; } to { background-position: -200% 0; } }
+
+  /* Presets */
+  .presets-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+  .preset {
+    position: relative;
+    height: 30px; padding: 0 12px;
+    color: var(--fg); background: var(--field);
+    border: 1px solid var(--field-line); border-radius: 5px;
+    font: 13px/1 "Segoe UI", sans-serif;
+    cursor: pointer;
+  }
+  .preset[aria-pressed=true] { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+  .preset .x {
+    position: absolute; top: -6px; right: -6px;
+    width: 16px; height: 16px; border-radius: 50%;
+    display: none; align-items: center; justify-content: center;
+    background: var(--muted); color: var(--bg);
+    font: 11px/1 "Segoe UI", sans-serif;
+  }
+  .preset:hover .x { display: flex; }
+  .preset.add { color: var(--muted); border-style: dashed; }
+  .preset.add:hover { color: var(--fg); border-color: var(--fg); }
+  .preset-name {
+    height: 30px; width: 180px; padding: 0 10px;
+    color: var(--fg); background: var(--field);
+    border: 1px solid var(--fg); border-radius: 5px;
+    font: 13px "Segoe UI", sans-serif; outline: none;
+  }
+
+  /* Font palette */
+  .font-chip {
+    position: relative;
+    height: 30px; min-width: 44px; padding: 0 10px;
+    color: var(--fg);
+    background: var(--field);
+    border: 1px solid var(--field-line);
+    border-radius: 5px;
+    font-size: 17px; line-height: 1;
+    cursor: pointer;
+  }
+  .font-chip[aria-expanded=true] { border-color: var(--fg); }
+  .font-chip .x {
+    position: absolute; top: -6px; right: -6px;
+    width: 16px; height: 16px; border-radius: 50%;
+    display: none; align-items: center; justify-content: center;
+    background: var(--fg); color: var(--bg);
+    font: 11px/1 "Segoe UI", sans-serif;
+  }
+  .font-chip:hover .x { display: flex; }
+  .font-chip.add { color: var(--muted); border-style: dashed; font: 16px/1 "Segoe UI", sans-serif; }
+  .font-chip.add:hover { color: var(--fg); border-color: var(--fg); }
+
+  /* Style options */
+  .hint { margin: -2px 0 4px; color: var(--muted); font-size: 12px; }
+
+  /* Switch */
+  .switch { position: relative; width: 32px; height: 18px; flex: none; }
+  .switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+  .switch span {
+    position: absolute; inset: 0; border-radius: 9px;
+    background: var(--field-line);
+    transition: background 120ms;
+    pointer-events: none;
+  }
+  .switch span::after {
+    content: ""; position: absolute; top: 3px; left: 3px;
+    width: 12px; height: 12px; border-radius: 50%;
+    background: var(--bg);
+    transition: transform 120ms;
+  }
+  .switch input:checked + span { background: var(--fg); }
+  .switch input:checked + span::after { transform: translateX(14px); }
+
+  /* Style picker */
+  .styles {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    padding: 8px 0 10px;
+  }
+  .style {
+    font: inherit; color: var(--fg); text-align: left;
+    background: var(--field);
+    border: 1px solid var(--field-line);
+    border-radius: 6px;
+    padding: 8px 10px 9px;
+    cursor: pointer;
+  }
+  .style b { display: block; font-weight: 600; }
+  .style span { display: block; color: var(--muted); font-size: 12px; line-height: 1.3; margin-top: 2px; }
+  .style:hover { border-color: var(--muted); }
+  .style[aria-pressed=true] { border-color: var(--fg); box-shadow: inset 0 0 0 1px var(--fg); }
+
+  /* Footer */
+  footer {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 20px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+  }
+  .link {
+    font: inherit; color: var(--fg);
+    background: none; border: 0; padding: 4px 0;
+    cursor: pointer;
+    text-decoration: underline;
+    text-decoration-color: var(--field-line);
+    text-underline-offset: 3px;
+  }
+  .link:hover { text-decoration-color: var(--fg); }
+</style>
+</head>
+<body>
+
+<div class="now">
+  <span class="dot" id="dot"></span>
+  <span class="now-title" id="now-title">Waiting for music</span>
+  <span class="now-sub" id="now-sub">Start a song</span>
+</div>
+
+<div class="stage">
+  <p id="pv-line"></p>
+  <p id="pv-next"></p>
+</div>
+
+<main>
+  <section>
+    <h2>Presets</h2>
+    <p class="hint" id="presets-hint">Save the current look, then switch back to it in one click. Also available from the tray icon menu.</p>
+    <div class="presets-list" id="presets"></div>
+  </section>
+
+  <section>
+    <h2>Style</h2>
+    <div class="styles" id="styles"></div>
+    <div class="row">
+      <label for="motion">Motion</label>
+      <div class="ctl"><input type="range" id="motion" min="0" max="1" step="0.01"><span class="val" data-for="motion"></span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Text</h2>
+    <div class="row">
+      <label>Font mode</label>
+      <div class="ctl">
+        <div class="seg" data-key="font_mode">
+          <button value="tek">Single</button><button value="secili">My picks</button><button value="rastgele">Random</button>
+        </div>
+      </div>
+    </div>
+    <div class="row font-row" data-modes="secili">
+      <label>Fonts</label>
+      <div class="ctl palette" id="font-palette"></div>
+    </div>
+    <div class="row font-row" data-modes="secili rastgele">
+      <label>Changes</label>
+      <div class="ctl">
+        <div class="seg" data-key="font_unit">
+          <button value="satir">Every line</button><button value="kelime">Every word</button>
+        </div>
+      </div>
+    </div>
+    <div class="row font-row" data-modes="tek">
+      <label for="font_family">Font</label>
+      <div class="ctl">
+        <button class="font-btn" id="font_family" aria-haspopup="listbox" aria-expanded="false">Lorem Ipsum</button>
+      </div>
+    </div>
+    <div class="font-list" id="font_list" role="listbox" tabindex="-1" hidden></div>
+    <div class="row">
+      <label>Weight</label>
+      <div class="ctl">
+        <div class="seg" data-key="font_weight" data-type="int">
+          <button value="300">Light</button><button value="400">Regular</button><button value="600">Bold</button><button value="800">Heavy</button>
+        </div>
+      </div>
+    </div>
+    <div class="row">
+      <label for="size">Size</label>
+      <div class="ctl"><input type="range" id="size" min="16" max="80" step="1"><span class="val" data-for="size"></span></div>
+    </div>
+    <div class="row">
+      <label>Alignment</label>
+      <div class="ctl">
+        <div class="seg" data-key="align">
+          <button value="left">Left</button><button value="center">Center</button><button value="right">Right</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Appearance</h2>
+    <div class="row">
+      <label>Color mode</label>
+      <div class="ctl">
+        <div class="seg" data-key="color_mode">
+          <button value="duz">Solid</button><button value="gecis">Gradient</button><button value="dagilim">Spread</button><button value="gokkusagi">Rainbow</button>
+        </div>
+      </div>
+    </div>
+    <div class="row" id="palette-row">
+      <label id="palette-label">Color</label>
+      <div class="ctl palette" id="palette"></div>
+    </div>
+    <div class="row mode-row" data-mode="gecis">
+      <label>Direction</label>
+      <div class="ctl">
+        <div class="seg" data-key="grad_dir">
+          <button value="yatay">Horizontal</button><button value="dikey">Vertical</button><button value="capraz">Diagonal</button>
+        </div>
+      </div>
+    </div>
+    <div class="row mode-row" data-mode="dagilim">
+      <label>Per</label>
+      <div class="ctl">
+        <div class="seg" data-key="dist_unit">
+          <button value="kelime">Word</button><button value="harf">Letter</button>
+        </div>
+      </div>
+    </div>
+    <div class="row mode-row" data-mode="dagilim">
+      <label>Order</label>
+      <div class="ctl">
+        <div class="seg" data-key="dist_order">
+          <button value="sirali">In order</button><button value="rastgele">Random</button>
+        </div>
+      </div>
+    </div>
+    <div class="row mode-row" data-mode="gokkusagi">
+      <label for="rainbow_speed">Flow speed</label>
+      <div class="ctl"><input type="range" id="rainbow_speed" min="0" max="1" step="0.01"><span class="val" data-for="rainbow_speed"></span></div>
+    </div>
+    <div class="row">
+      <label for="main_alpha">Opacity</label>
+      <div class="ctl"><input type="range" id="main_alpha" min="0.1" max="1" step="0.01"><span class="val" data-for="main_alpha"></span></div>
+    </div>
+    <div class="row">
+      <label for="shadow">Shadow</label>
+      <div class="ctl"><input type="range" id="shadow" min="0" max="1" step="0.01"><span class="val" data-for="shadow"></span></div>
+    </div>
+    <div class="row">
+      <label for="show_next">Next line</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="show_next"><span></span></span></div>
+    </div>
+    <div class="row" id="next-row">
+      <label for="next_alpha">Next line opacity</label>
+      <div class="ctl"><input type="range" id="next_alpha" min="0.05" max="1" step="0.01"><span class="val" data-for="next_alpha"></span></div>
+    </div>
+    <div class="row" id="title_card-row">
+      <label for="title_card">Title card</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="title_card"><span></span></span></div>
+    </div>
+    <div class="row" id="gap_dots-row">
+      <label for="gap_dots">Instrumental breaks</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="gap_dots"><span></span></span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Position</h2>
+    <div class="row">
+      <label for="anchor_x">Horizontal</label>
+      <div class="ctl"><input type="range" id="anchor_x" min="0" max="1" step="0.005"><span class="val" data-for="anchor_x"></span></div>
+    </div>
+    <div class="row">
+      <label for="anchor_y">Vertical</label>
+      <div class="ctl"><input type="range" id="anchor_y" min="0" max="1" step="0.005"><span class="val" data-for="anchor_y"></span></div>
+    </div>
+    <div class="row">
+      <label for="width">Width</label>
+      <div class="ctl"><input type="range" id="width" min="0.2" max="1" step="0.01"><span class="val" data-for="width"></span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Timing</h2>
+    <div class="row">
+      <label for="offset_ms">Offset</label>
+      <div class="ctl"><input type="range" id="offset_ms" min="-1000" max="1500" step="50"><span class="val" data-for="offset_ms"></span></div>
+    </div>
+    <div class="row" id="song-offset-row">
+      <label for="song_offset">For this song</label>
+      <div class="ctl"><input type="range" class="custom" id="song_offset" min="-2000" max="2000" step="50"><span class="val" id="song_offset_val"></span></div>
+    </div>
+    <p class="hint" id="song-offset-hint"></p>
+  </section>
+
+  <section>
+    <h2>Behavior</h2>
+    <div class="row">
+      <label>When paused</label>
+      <div class="ctl">
+        <div class="seg" data-key="paused">
+          <button value="kalsin">Stay</button><button value="solsun">Fade</button><button value="gizlensin">Hide</button>
+        </div>
+      </div>
+    </div>
+    <div class="row" id="hide_fullscreen-row">
+      <label for="hide_fullscreen">Hide in fullscreen</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="hide_fullscreen"><span></span></span></div>
+    </div>
+    <div class="row" id="monitor-row">
+      <label>Screen</label>
+      <div class="ctl"><div class="seg" data-key="monitor" data-type="int" id="monitor-seg"></div></div>
+    </div>
+    <div class="row" id="src_spotify-row">
+      <label for="src_spotify">Spotify</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="src_spotify"><span></span></span></div>
+    </div>
+    <div class="row" id="src_apple-row">
+      <label for="src_apple">Apple Music</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="src_apple"><span></span></span></div>
+    </div>
+    <div class="row" id="src_ytmusic-row">
+      <label for="src_ytmusic">YouTube Music</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="src_ytmusic"><span></span></span></div>
+    </div>
+    <div class="row" id="src_browser-row">
+      <label for="src_browser">Browser (YouTube)</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="src_browser"><span></span></span></div>
+    </div>
+    <p class="hint" id="lyrics-dir"></p>
+  </section>
+
+  <section>
+    <h2>Style options · <span id="so-name"></span></h2>
+    <p class="hint">Applies to the selected style only; each style remembers its own options.</p>
+    <div class="row">
+      <label for="so_scatter">Scattered layout</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="so_scatter"><span></span></span></div>
+    </div>
+    <div class="row" id="copies-row">
+      <label for="so_copies">Copies</label>
+      <div class="ctl"><input type="range" id="so_copies" data-opt="copies" min="0" max="6" step="1"><span class="val" data-for="so_copies"></span></div>
+    </div>
+    <div class="row" id="copy-styles-row">
+      <label for="so_copy_styles">Mixed styles</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="so_copy_styles"><span></span></span></div>
+    </div>
+    <div class="row">
+      <label for="so_glow">Neon glow</label>
+      <div class="ctl"><input type="range" id="so_glow" data-opt="glow" min="0" max="1" step="0.01"><span class="val" data-for="so_glow"></span></div>
+    </div>
+    <div class="row" id="glow-size-row">
+      <label for="so_glow_size">Spread</label>
+      <div class="ctl"><input type="range" id="so_glow_size" data-opt="glow_size" min="0" max="1" step="0.01"><span class="val" data-for="so_glow_size"></span></div>
+    </div>
+    <div class="row" id="so_outline-row">
+      <label for="so_outline">Outline</label>
+      <div class="ctl"><input type="range" id="so_outline" data-opt="outline" min="0" max="1" step="0.01"><span class="val" data-for="so_outline"></span></div>
+    </div>
+    <div class="row" id="outline-color-row">
+      <label>Outline color</label>
+      <div class="ctl"><div class="seg" id="outline-seg"><button value="0">Black</button><button value="16777215">White</button></div></div>
+    </div>
+    <div class="row" id="so_glitch-row">
+      <label for="so_glitch">Glitch</label>
+      <div class="ctl"><input type="range" id="so_glitch" data-opt="glitch" min="0" max="1" step="0.01"><span class="val" data-for="so_glitch"></span></div>
+    </div>
+    <div class="row" id="so_backdrop-row">
+      <label for="so_backdrop">Backdrop</label>
+      <div class="ctl"><input type="range" id="so_backdrop" data-opt="backdrop" min="0" max="1" step="0.01"><span class="val" data-for="so_backdrop"></span></div>
+    </div>
+    <div class="row" id="so_react-row">
+      <label for="so_react">React to sound</label>
+      <div class="ctl"><input type="range" id="so_react" data-opt="react" min="0" max="1" step="0.01"><span class="val" data-for="so_react"></span></div>
+    </div>
+    <div class="row" id="so_shake-row">
+      <label for="so_shake">Shake on beats</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="so_shake"><span></span></span></div>
+    </div>
+    <p class="hint">When the music gets really loud, shake the desktop too:</p>
+    <div class="row" id="so_shake_wall-row">
+      <label for="so_shake_wall">Wallpaper</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="so_shake_wall"><span></span></span></div>
+    </div>
+    <div class="row" id="so_shake_icons-row">
+      <label for="so_shake_icons">Icons</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="so_shake_icons"><span></span></span></div>
+    </div>
+    <div class="row" id="so_desk_thresh-row">
+      <label for="so_desk_thresh">Shake threshold</label>
+      <div class="ctl"><input type="range" id="so_desk_thresh" data-opt="desk_thresh" min="0" max="1" step="0.01"><span class="val" data-for="so_desk_thresh"></span></div>
+    </div>
+    <div class="row" id="so_desk_power-row">
+      <label for="so_desk_power">Shake strength</label>
+      <div class="ctl"><input type="range" id="so_desk_power" data-opt="desk_power" min="0" max="1" step="0.01"><span class="val" data-for="so_desk_power"></span></div>
+    </div>
+  </section>
+</main>
+
+<div class="picker" id="picker" hidden>
+  <div class="sv" id="sv"><i id="sv-dot"></i></div>
+  <input type="range" class="hue" id="hue" min="0" max="360" step="1">
+  <div class="presets" id="swatches"></div>
+  <div class="picker-row">
+    <input type="text" id="hex-in" maxlength="7" spellcheck="false" aria-label="Color code">
+    <button class="link" id="remove-color">Remove</button>
+  </div>
+</div>
+
+<footer>
+  <button class="link" id="reset">Reset to defaults</button>
+  <span>Changes apply instantly</span>
+</footer>
+
+<script>
+(() => {
+  const init = window.__INIT__ || {
+    settings: {
+      style: "sade", motion: 0.6,
+      font_family: "Segoe UI", font_mode: "tek", fonts: [], font_unit: "satir",
+      font_weight: 600, size: 34, align: "center",
+      colors: ["#ffffff"], color_mode: "duz", grad_dir: "yatay", dist_unit: "kelime",
+      dist_order: "sirali", rainbow_speed: 0.3,
+      main_alpha: 0.9, show_next: true, next_alpha: 0.42,
+      shadow: 0.35, anchor_x: 0.5, anchor_y: 0.8, width: 0.7, offset_ms: 250,
+      song_offsets: {}, paused: "solsun", hide_fullscreen: true, monitor: 0,
+      title_card: true, gap_dots: true, presets: [],
+      src_spotify: true, src_apple: true, src_ytmusic: true, src_browser: true,
+      style_opts: {}
+    },
+    fonts: ["Segoe UI", "Georgia", "Consolas"]
+  };
+  init.defaults = init.defaults || structuredClone(init.settings);
+  let s = structuredClone(init.settings);
+  const $ = (id) => document.getElementById(id);
+
+  // --- Formatting ---
+  const pct = (v) => Math.round(v * 100) + "%";
+  const fmt = {
+    size: (v) => v + " px",
+    main_alpha: pct, next_alpha: pct, shadow: pct,
+    anchor_x: pct, anchor_y: pct, width: pct,
+    offset_ms: (v) => (v > 0 ? "+" : "") + v + " ms",
+    motion: pct,
+    rainbow_speed: (v) => (v === 0 ? "Still" : pct(v)),
+    so_glow: (v) => (v === 0 ? "Off" : pct(v)),
+    so_glow_size: pct,
+    so_copies: (v) => (v === 0 ? "None" : String(v)),
+    so_outline: (v) => (v === 0 ? "Off" : pct(v)),
+    so_glitch: (v) => (v === 0 ? "Off" : pct(v)),
+    so_backdrop: (v) => (v === 0 ? "Off" : pct(v)),
+    so_react: (v) => (v === 0 ? "Off" : pct(v)),
+    so_desk_thresh: (v) => (v < 0.34 ? "Often" : v < 0.67 ? "Medium" : "Peaks only"),
+    so_desk_power: pct,
+  };
+  // Screen choice when there is more than one.
+  {
+    const mons = (window.__INIT__ && window.__INIT__.monitors) || [];
+    const seg = $("monitor-seg");
+    mons.forEach((m, i) => {
+      const b = document.createElement("button");
+      b.value = String(i);
+      b.textContent = m;
+      seg.appendChild(b);
+    });
+    $("monitor-row").hidden = mons.length < 2;
+    const dir = window.__INIT__ && window.__INIT__.lyrics_dir;
+    $("lyrics-dir").textContent = dir ? "Your own .lrc files: " + dir + " (\"Artist - Title.lrc\")" : "";
+  }
+
+  // --- Styles (ids match src/styles.rs) ---
+  const STYLES = [
+    ["sade", "Simple", "The line fades in softly"],
+    ["karaoke", "Karaoke", "Words light up as they are sung"],
+    ["titrek", "Jitter", "Letters tremble and jolt on entry"],
+    ["daktilo", "Typewriter", "Typed letter by letter"],
+    ["pop", "Word by word", "Words pop in one by one"],
+    ["dalga", "Wave", "Letters ripple"],
+    ["akis", "Flow", "Lines rise from below and fade at the top"],
+    ["yagmur", "Rain", "Letters fall from above and settle"],
+    ["ruzgar", "Wind", "Letters blow in and sway in the breeze"],
+    ["patlama", "Burst", "The old line shatters and scatters"],
+    ["rastgele", "Random", "Every line comes in a different style"],
+  ];
+  const stylesEl = $("styles");
+  for (const [id, name, desc] of STYLES) {
+    const b = document.createElement("button");
+    b.className = "style";
+    b.dataset.id = id;
+    b.innerHTML = "<b></b><span></span>";
+    b.firstChild.textContent = name;
+    b.lastChild.textContent = desc;
+    stylesEl.appendChild(b);
+  }
+  stylesEl.addEventListener("click", (e) => {
+    const b = e.target.closest(".style");
+    if (b) set("style", b.dataset.id);
+  });
+
+  // --- Send to Rust (at most once per frame) ---
+  let queued = false;
+  function send() {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      if (window.ipc) window.ipc.postMessage(JSON.stringify({ type: "update", settings: s }));
+    });
+  }
+  let set = function (key, value) {
+    s[key] = value;
+    render();
+    send();
+  };
+
+  // --- Fonts ---
+  // No names: each option writes "Lorem Ipsum" in its own font (the name is in the tooltip).
+  const SAMPLE = "Lorem Ipsum";
+  const ff = (f) => `"${f}", "Segoe UI", sans-serif`;
+  const fontBtn = $("font_family");
+  const fontList = $("font_list");
+  const fonts = init.fonts.includes(s.font_family) ? init.fonts : [s.font_family, ...init.fonts];
+  let active = -1;
+
+  function buildFontList() {
+    if (fontList.childElementCount) return;
+    fonts.forEach((f, i) => {
+      const o = document.createElement("div");
+      o.className = "font-opt";
+      o.setAttribute("role", "option");
+      o.dataset.i = i;
+      o.title = f;
+      o.textContent = SAMPLE;
+      o.style.fontFamily = ff(f);
+      fontList.appendChild(o);
+    });
+  }
+  function markActive(i) {
+    const opts = fontList.children;
+    if (opts[active]) opts[active].classList.remove("active");
+    active = Math.max(0, Math.min(fonts.length - 1, i));
+    const o = opts[active];
+    o.classList.add("active");
+    if (o.offsetTop < fontList.scrollTop) fontList.scrollTop = o.offsetTop - 4;
+    else if (o.offsetTop + o.offsetHeight > fontList.scrollTop + fontList.clientHeight)
+      fontList.scrollTop = o.offsetTop + o.offsetHeight - fontList.clientHeight + 4;
+  }
+  // What the list picks: the single font, a new palette entry, or a replacement for one in the palette.
+  let fontTarget = { kind: "single" };
+  let fontAnchor = fontBtn;
+  function openFonts(target = { kind: "single" }, anchor = fontBtn) {
+    closeFonts(false);
+    fontTarget = target;
+    fontAnchor = anchor;
+    buildFontList();
+    const current = target.kind === "single" ? s.font_family : target.kind === "replace" ? s.fonts[target.i] : null;
+    for (const o of fontList.children) {
+      const f = fonts[o.dataset.i];
+      o.style.fontWeight = s.font_weight;
+      o.setAttribute("aria-selected", String(target.kind === "single" ? f === current : s.fonts.includes(f)));
+    }
+    const r = anchor.closest(".ctl").getBoundingClientRect();
+    const a = anchor.getBoundingClientRect();
+    const below = innerHeight - a.bottom - 12;
+    fontList.style.left = r.left + "px";
+    fontList.style.width = r.width + "px";
+    fontList.hidden = false;
+    const h = Math.min(320, fontList.scrollHeight);
+    fontList.style.top = (below >= h || below >= a.top ? a.bottom + 4 : a.top - h - 4) + "px";
+    anchor.setAttribute("aria-expanded", "true");
+    markActive(Math.max(0, fonts.indexOf(current ?? s.font_family)));
+    const cur = fontList.children[active];
+    fontList.scrollTop = cur.offsetTop - (fontList.clientHeight - cur.offsetHeight) / 2;
+    fontList.focus({ preventScroll: true });
+  }
+  function closeFonts(refocus) {
+    if (fontList.hidden) return;
+    fontList.hidden = true;
+    fontAnchor.setAttribute("aria-expanded", "false");
+    if (refocus && fontAnchor.isConnected) fontAnchor.focus({ preventScroll: true });
+  }
+  function pickFont(i) {
+    const f = fonts[i];
+    const t = fontTarget;
+    closeFonts(true);
+    if (t.kind === "single") set("font_family", f);
+    else if (t.kind === "add") set("fonts", s.fonts.includes(f) ? s.fonts : [...s.fonts, f]);
+    else {
+      const fs = [...s.fonts];
+      fs[t.i] = f;
+      set("fonts", [...new Set(fs)]);
+    }
+  }
+
+  // My picks: each font shows as "Aa" in its own face (the name is in the tooltip).
+  const MAX_FONTS = 8;
+  const fontPal = $("font-palette");
+  function renderFontPalette() {
+    fontPal.textContent = "";
+    s.fonts.forEach((f, i) => {
+      const b = document.createElement("button");
+      b.className = "font-chip";
+      b.dataset.i = i;
+      b.title = f;
+      b.style.fontFamily = ff(f);
+      b.style.fontWeight = s.font_weight;
+      b.textContent = "Aa";
+      const x = document.createElement("span");
+      x.className = "x";
+      x.textContent = "×";
+      x.title = "Remove";
+      b.appendChild(x);
+      fontPal.appendChild(b);
+    });
+    if (s.fonts.length < MAX_FONTS) {
+      const add = document.createElement("button");
+      add.className = "font-chip add";
+      add.textContent = "+";
+      add.title = "Add font";
+      fontPal.appendChild(add);
+    }
+    const n = document.createElement("span");
+    n.className = "hex";
+    n.textContent = s.fonts.length < 2 ? "pick at least 2" : `${s.fonts.length} fonts`;
+    fontPal.appendChild(n);
+  }
+  fontPal.addEventListener("click", (e) => {
+    const b = e.target.closest(".font-chip");
+    if (!b) return;
+    if (e.target.closest(".x")) {
+      closeFonts(false);
+      set("fonts", s.fonts.filter((_, i) => i !== +b.dataset.i));
+      return;
+    }
+    if (!fontList.hidden && fontAnchor === b) return closeFonts(false);
+    openFonts(b.classList.contains("add") ? { kind: "add" } : { kind: "replace", i: +b.dataset.i }, b);
+  });
+  fontBtn.addEventListener("click", () => (fontList.hidden ? openFonts() : closeFonts(false)));
+  fontBtn.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); openFonts(); }
+  });
+  fontList.addEventListener("click", (e) => {
+    const o = e.target.closest(".font-opt");
+    if (o) pickFont(+o.dataset.i);
+  });
+  fontList.addEventListener("mousemove", (e) => {
+    const o = e.target.closest(".font-opt");
+    if (o && +o.dataset.i !== active) markActive(+o.dataset.i);
+  });
+  fontList.addEventListener("keydown", (e) => {
+    const page = 8;
+    const k = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page }[e.key];
+    if (k) { e.preventDefault(); markActive(active + k); }
+    else if (e.key === "Home") { e.preventDefault(); markActive(0); }
+    else if (e.key === "End") { e.preventDefault(); markActive(fonts.length - 1); }
+    else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pickFont(active); }
+    else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); closeFonts(true); }
+  });
+  document.addEventListener("mousedown", (e) => {
+    if (!fontList.hidden && !fontList.contains(e.target) && e.target !== fontBtn && !e.target.closest(".font-chip")) closeFonts(false);
+  });
+  document.querySelector("main").addEventListener("scroll", () => closeFonts(false));
+  addEventListener("resize", () => closeFonts(false));
+
+  // --- Sliders ---
+  for (const input of document.querySelectorAll("input[type=range]:not([data-opt]):not(.hue):not(.custom)")) {
+    input.addEventListener("input", () => {
+      const v = input.step && input.step.includes(".") ? parseFloat(input.value) : parseInt(input.value, 10);
+      set(input.id, v);
+    });
+  }
+
+  // --- Segmented controls ---
+  for (const seg of document.querySelectorAll(".seg[data-key]")) {
+    seg.addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (!b) return;
+      set(seg.dataset.key, seg.dataset.type === "int" ? parseInt(b.value, 10) : b.value);
+    });
+  }
+
+  // --- Color palette and picker ---
+  const PRESETS = ["#ffffff", "#f2e6cf", "#b9bcc0", "#121212", "#ff5e62", "#ffc371", "#ffd166", "#06d6a0", "#3df2ff", "#118ab2", "#ff4fd8"];
+  const MAX_COLORS = 6;
+  const multi = () => s.color_mode === "gecis" || s.color_mode === "dagilim";
+  const palEl = $("palette"), picker = $("picker"), sv = $("sv"), hueIn = $("hue"), hexIn = $("hex-in");
+  let editing = -1; // color being edited
+  let hsvNow = [0, 0, 1];
+
+  for (const c of PRESETS) {
+    const b = document.createElement("button");
+    b.style.background = c;
+    b.dataset.c = c;
+    b.title = c.toUpperCase();
+    $("swatches").appendChild(b);
+  }
+
+  function hexToHsv(h) {
+    const [r, g, b] = hexToRgb(h).map((v) => v / 255);
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+    let hue = 0;
+    if (d) hue = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+    return [((hue * 60) + 360) % 360, mx ? d / mx : 0, mx];
+  }
+  function hsvToHex([h, sa, v]) {
+    const f = (n) => {
+      const k = (n + h / 60) % 6;
+      return v - v * sa * Math.max(0, Math.min(k, 4 - k, 1));
+    };
+    return "#" + [f(5), f(3), f(1)].map((x) => Math.round(x * 255).toString(16).padStart(2, "0")).join("");
+  }
+  function setColor(i, hex) {
+    const cs = [...s.colors];
+    cs[i] = hex.toLowerCase();
+    set("colors", cs);
+  }
+  function syncPicker() {
+    const [h, sa, v] = hsvNow;
+    sv.style.setProperty("--hue", `hsl(${h}, 100%, 50%)`);
+    $("sv-dot").style.left = sa * 100 + "%";
+    $("sv-dot").style.top = (1 - v) * 100 + "%";
+    hueIn.value = h;
+    if (document.activeElement !== hexIn) hexIn.value = s.colors[editing].toUpperCase();
+    $("remove-color").disabled = s.colors.length <= (multi() ? 2 : 1);
+  }
+  function openPicker(i, anchor) {
+    editing = i;
+    hsvNow = hexToHsv(s.colors[i]);
+    picker.hidden = false;
+    const r = anchor.getBoundingClientRect();
+    const ph = picker.offsetHeight, pw = picker.offsetWidth;
+    const top = innerHeight - r.bottom - 8 >= ph ? r.bottom + 6 : Math.max(8, r.top - ph - 6);
+    picker.style.top = top + "px";
+    picker.style.left = Math.min(innerWidth - pw - 8, Math.max(8, r.left - 8)) + "px";
+    syncPicker();
+    renderPalette();
+  }
+  function closePicker() {
+    if (picker.hidden) return;
+    picker.hidden = true;
+    editing = -1;
+    renderPalette();
+  }
+  function renderPalette() {
+    palEl.textContent = "";
+    const shown = multi() ? s.colors : s.colors.slice(0, 1);
+    shown.forEach((c, i) => {
+      const b = document.createElement("button");
+      b.className = "chip";
+      b.style.background = c;
+      b.title = c.toUpperCase();
+      b.dataset.i = i;
+      b.setAttribute("aria-expanded", String(i === editing));
+      palEl.appendChild(b);
+    });
+    if (multi() && s.colors.length < MAX_COLORS) {
+      const add = document.createElement("button");
+      add.className = "chip add";
+      add.textContent = "+";
+      add.title = "Add color";
+      palEl.appendChild(add);
+    }
+    const hex = document.createElement("span");
+    hex.className = "hex";
+    hex.textContent = multi() ? `${s.colors.length} colors` : s.colors[0].toUpperCase();
+    palEl.appendChild(hex);
+  }
+  palEl.addEventListener("click", (e) => {
+    const b = e.target.closest(".chip");
+    if (!b) return;
+    if (b.classList.contains("add")) {
+      const next = PRESETS.find((c) => !s.colors.includes(c)) || "#ffffff";
+      set("colors", [...s.colors, next]);
+      openPicker(s.colors.length - 1, palEl.children[s.colors.length - 1]);
+      return;
+    }
+    const i = +b.dataset.i;
+    if (i === editing) closePicker();
+    else openPicker(i, b);
+  });
+
+  // Dragging in the saturation/brightness area.
+  function svAt(e) {
+    const r = sv.getBoundingClientRect();
+    const sa = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    const v = 1 - Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
+    hsvNow = [hsvNow[0], sa, v];
+    setColor(editing, hsvToHex(hsvNow));
+    syncPicker();
+  }
+  sv.addEventListener("pointerdown", (e) => {
+    sv.setPointerCapture(e.pointerId);
+    svAt(e);
+  });
+  sv.addEventListener("pointermove", (e) => {
+    if (sv.hasPointerCapture(e.pointerId)) svAt(e);
+  });
+  hueIn.addEventListener("input", () => {
+    hsvNow = [+hueIn.value, hsvNow[1], hsvNow[2]];
+    setColor(editing, hsvToHex(hsvNow));
+    syncPicker();
+  });
+  hexIn.addEventListener("input", () => {
+    let v = hexIn.value.trim();
+    if (!v.startsWith("#")) v = "#" + v;
+    if (/^#[0-9a-f]{6}$/i.test(v)) {
+      hsvNow = hexToHsv(v);
+      setColor(editing, v);
+      syncPicker();
+    }
+  });
+  $("swatches").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    hsvNow = hexToHsv(b.dataset.c);
+    setColor(editing, b.dataset.c);
+    syncPicker();
+  });
+  $("remove-color").addEventListener("click", () => {
+    const cs = s.colors.filter((_, i) => i !== editing);
+    closePicker();
+    set("colors", cs);
+  });
+  document.addEventListener("mousedown", (e) => {
+    if (!picker.hidden && !picker.contains(e.target) && !e.target.closest(".chip")) closePicker();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closePicker();
+  });
+  document.querySelector("main").addEventListener("scroll", closePicker);
+  addEventListener("resize", closePicker);
+
+  // Switching to a multi-color mode with one color: add a second.
+  const setMode = set;
+  set = function (key, value) {
+    if (key === "color_mode" && (value === "gecis" || value === "dagilim") && s.colors.length < 2) {
+      s.colors = [...s.colors, s.colors[0] === "#3df2ff" ? "#ff4fd8" : "#3df2ff"];
+    }
+    if (key === "color_mode") closePicker();
+    if (key === "font_mode") {
+      closeFonts(false);
+      if (value === "secili" && s.fonts.length === 0) s.fonts = [s.font_family];
+    }
+    setMode(key, value);
+  };
+
+  // --- Style options (selected style only) ---
+  const opts = () => ({ glow: 0, glow_size: 0.5, scatter: false, copies: 0, copy_styles: false, outline: 0, outline_color: 0, glitch: 0, backdrop: 0, react: 0, shake: false, shake_wall: false, shake_icons: false, desk_thresh: 0.5, desk_power: 0.5, ...(s.style_opts || {})[s.style] });
+  const setOpt = (k, v) => set("style_opts", { ...(s.style_opts || {}), [s.style]: { ...opts(), [k]: v } });
+  $("so_shake").addEventListener("change", (e) => setOpt("shake", e.target.checked));
+  $("so_shake_wall").addEventListener("change", (e) => setOpt("shake_wall", e.target.checked));
+  $("so_shake_icons").addEventListener("change", (e) => setOpt("shake_icons", e.target.checked));
+
+  // --- Presets ---
+  // Settings unrelated to the look are not saved (same as PRESET_SKIP in src/settings.rs).
+  const PRESET_SKIP = ["presets", "song_offsets", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "monitor", "hide_fullscreen", "offset_ms"];
+  const lookOf = (x) => {
+    const o = structuredClone(x);
+    for (const k of PRESET_SKIP) delete o[k];
+    return o;
+  };
+  const stable = (v) =>
+    Array.isArray(v) ? "[" + v.map(stable).join(",") + "]"
+    : v && typeof v === "object" ? "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + stable(v[k])).join(",") + "}"
+    : JSON.stringify(v);
+  const presetsEl = $("presets");
+  let naming = false;
+  function renderPresets() {
+    const list = s.presets || [];
+    const cur = stable(lookOf(s));
+    presetsEl.textContent = "";
+    list.forEach((p, i) => {
+      const b = document.createElement("button");
+      b.className = "preset";
+      b.dataset.i = i;
+      b.textContent = p.name;
+      b.title = "Apply";
+      b.setAttribute("aria-pressed", String(stable({ ...lookOf(s), ...p.data }) === cur));
+      const x = document.createElement("span");
+      x.className = "x";
+      x.textContent = "×";
+      x.title = "Delete";
+      b.appendChild(x);
+      presetsEl.appendChild(b);
+    });
+    if (naming) {
+      const inp = document.createElement("input");
+      inp.className = "preset-name";
+      inp.placeholder = "Name (Enter to save)";
+      inp.maxLength = 40;
+      presetsEl.appendChild(inp);
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") savePreset(inp.value);
+        if (e.key === "Escape") { naming = false; renderPresets(); }
+      });
+      inp.addEventListener("blur", () => { if (naming) { naming = false; renderPresets(); } });
+      requestAnimationFrame(() => inp.focus());
+    } else if (list.length < 40) {
+      const add = document.createElement("button");
+      add.className = "preset add";
+      add.textContent = "+ Save";
+      add.title = "Save the current look";
+      presetsEl.appendChild(add);
+    }
+  }
+  function savePreset(name) {
+    name = name.trim();
+    naming = false;
+    if (!name) return renderPresets();
+    const list = (s.presets || []).filter((p) => p.name.toLowerCase() !== name.toLowerCase());
+    const at = (s.presets || []).findIndex((p) => p.name.toLowerCase() === name.toLowerCase());
+    const p = { name, data: lookOf(s) };
+    // Saving under an existing name updates it in place.
+    if (at >= 0) list.splice(at, 0, p);
+    else list.push(p);
+    set("presets", list);
+  }
+  presetsEl.addEventListener("mousedown", (e) => {
+    // Keep the clicked button from vanishing when the name box blurs.
+    if (naming && e.target.closest(".preset")) e.preventDefault();
+  });
+  presetsEl.addEventListener("click", (e) => {
+    const b = e.target.closest(".preset");
+    if (!b) return;
+    if (b.classList.contains("add")) {
+      naming = true;
+      return renderPresets();
+    }
+    const i = +b.dataset.i;
+    if (e.target.classList.contains("x")) {
+      set("presets", s.presets.filter((_, k) => k !== i));
+      return;
+    }
+    s = { ...s, ...structuredClone(s.presets[i].data) };
+    closePicker();
+    render();
+    send();
+  });
+  $("outline-seg").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (b) setOpt("outline_color", parseInt(b.value, 10));
+  });
+  // Per-song offset (for the playing song).
+  $("song_offset").addEventListener("input", (e) => {
+    if (!status.song_key) return;
+    const m = { ...(s.song_offsets || {}) };
+    const v = parseInt(e.target.value, 10);
+    if (v === 0) delete m[status.song_key];
+    else m[status.song_key] = v;
+    set("song_offsets", m);
+  });
+  $("so_copy_styles").addEventListener("change", (e) => {
+    set("style_opts", { ...(s.style_opts || {}), [s.style]: { ...opts(), copy_styles: e.target.checked } });
+  });
+  $("so_scatter").addEventListener("change", (e) => {
+    set("style_opts", { ...(s.style_opts || {}), [s.style]: { ...opts(), scatter: e.target.checked } });
+  });
+  for (const input of document.querySelectorAll("input[data-opt]")) {
+    input.addEventListener("input", () => {
+      const o = opts();
+      o[input.dataset.opt] = parseFloat(input.value);
+      set("style_opts", { ...(s.style_opts || {}), [s.style]: o });
+    });
+  }
+
+  // --- Switches ---
+  $("show_next").addEventListener("change", (e) => set("show_next", e.target.checked));
+  for (const k of ["title_card", "gap_dots", "hide_fullscreen", "src_spotify", "src_apple", "src_ytmusic", "src_browser"]) {
+    $(k).addEventListener("change", (e) => set(k, e.target.checked));
+  }
+
+  // --- Reset ---
+  $("reset").addEventListener("click", () => {
+    // Presets and per-song offsets are kept.
+    s = { ...structuredClone(init.defaults), presets: s.presets || [], song_offsets: s.song_offsets || {} };
+    closePicker();
+    render();
+    send();
+  });
+
+  // --- Status (from Rust) ---
+  let status = { line: "", next: "" };
+  const LYRIC_STATE = {
+    loading: "Looking for lyrics",
+    none: "No lyrics found for this song",
+    instrumental: "Instrumental",
+  };
+  window.onStatus = (st) => {
+    // A preset was picked from the tray menu.
+    if (st.apply_settings) {
+      s = st.apply_settings;
+      closePicker();
+      render();
+      return;
+    }
+    status = st;
+    const has = !!st.title;
+    $("dot").classList.toggle("live", has && st.playing);
+    $("now-title").textContent = has ? st.title : "Waiting for music";
+    let sub = has ? st.artist || "" : "Start a song";
+    if (has && !st.playing) sub += " · paused";
+    if (has && LYRIC_STATE[st.lyrics]) sub += " · " + LYRIC_STATE[st.lyrics];
+    $("now-sub").textContent = sub;
+    renderSongOffset();
+    renderPreview();
+  };
+
+  // --- Drawing ---
+  function hexToRgb(h) {
+    const v = parseInt(h.slice(1), 16);
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+  }
+  // Preview: a rough CSS version of what is drawn on the desktop.
+  function hash(str, n) {
+    let h = 2166136261;
+    for (const ch of str) h = Math.imul(h ^ ch.codePointAt(0), 16777619);
+    h ^= n * 2654435761;
+    h = Math.imul(h ^ (h >>> 15), 2246822507);
+    return (h ^ (h >>> 13)) >>> 0;
+  }
+  function paintText(el, text) {
+    el.textContent = "";
+    el.style.background = "";
+    el.style.webkitBackgroundClip = "";
+    el.style.color = "";
+    el.style.animation = "";
+    const cs = s.colors;
+    if (s.color_mode === "dagilim") {
+      const words = s.dist_unit === "kelime";
+      const n = cs.length;
+      let unit = 0, inWord = false, prev = -1, idx = 0, span = null;
+      for (const ch of text) {
+        const space = /\s/.test(ch);
+        const starts = words ? !space && !inWord : !space;
+        if (starts) {
+          if (s.dist_order === "rastgele") {
+            idx = hash(text, unit) % n;
+            if (n > 1 && idx === prev) idx = (idx + 1) % n;
+          } else idx = unit % n;
+          prev = idx;
+          unit++;
+          span = document.createElement("span");
+          span.style.color = cs[idx];
+          el.appendChild(span);
+        }
+        inWord = !space;
+        if (space || !span) el.appendChild(document.createTextNode(ch));
+        else span.textContent += ch;
+        if (space) span = null;
+      }
+      return;
+    }
+    el.textContent = text;
+    if (s.color_mode === "duz") {
+      el.style.color = cs[0];
+      return;
+    }
+    let grad;
+    if (s.color_mode === "gecis") {
+      const deg = { yatay: 90, dikey: 180, capraz: 135 }[s.grad_dir];
+      grad = `linear-gradient(${deg}deg, ${cs.length > 1 ? cs.join(", ") : cs[0] + "," + cs[0]})`;
+    } else {
+      const stops = Array.from({ length: 7 }, (_, i) => `hsl(${i * 60 * 0.85}, 90%, 64%)`);
+      grad = `linear-gradient(90deg, ${stops.join(", ")}, hsl(0, 90%, 64%))`;
+      el.style.backgroundSize = "200% 100%";
+      if (s.rainbow_speed > 0) el.style.animation = `flow ${(6 / s.rainbow_speed).toFixed(1)}s linear infinite`;
+    }
+    el.style.background = grad;
+    if (s.color_mode === "gokkusagi") el.style.backgroundSize = "200% 100%";
+    el.style.webkitBackgroundClip = "text";
+    el.style.color = "transparent";
+  }
+  function renderPreview() {
+    const line = $("pv-line"), next = $("pv-next");
+    // Show real lyrics if there are any, otherwise sample text (never a mix).
+    const real = !!(status.line || status.next);
+    const lineText = real ? status.line : "Lyrics will show up here, on your desktop";
+    const nextText = real ? status.next : "with the next line right below";
+    const px = Math.min(30, Math.max(13, s.size * 0.62));
+    const o = opts();
+    const glowColor = s.color_mode === "gokkusagi" ? "#ffffff" : s.colors[0];
+    const filters = [];
+    if (o.glow > 0) {
+      const r = (2 + o.glow_size * px * 0.5).toFixed(1);
+      filters.push(`drop-shadow(0 0 ${r}px ${glowColor})`);
+      if (o.glow > 0.5) filters.push(`drop-shadow(0 0 ${(r * 0.5).toFixed(1)}px ${glowColor})`);
+    }
+    if (s.shadow > 0) filters.push(`drop-shadow(0 1px 1px rgba(0,0,0,${(s.shadow * 0.9).toFixed(2)}))`);
+    for (const [el, text, size, weight, alpha] of [
+      [line, lineText, px, s.font_weight, s.main_alpha],
+      [next, s.show_next ? nextText : "", px * 0.6, Math.min(400, s.font_weight), s.next_alpha],
+    ]) {
+      paintText(el, text);
+      // My picks: approximated per line (on the desktop it can also change per word).
+      const fam = s.font_mode === "secili" && s.fonts.length ? s.fonts[hash(text, 0) % s.fonts.length] : s.font_family;
+      el.style.fontFamily = `"${fam}", "Segoe UI", sans-serif`;
+      el.style.fontSize = size + "px";
+      el.style.fontWeight = weight;
+      el.style.textAlign = s.align;
+      el.style.opacity = alpha;
+      el.style.filter = filters.join(" ");
+    }
+    // Lighten the preview background for dark text.
+    const lum = Math.min(...s.colors.map((c) => {
+      const [r, g, b] = hexToRgb(c);
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }));
+    document.querySelector(".stage").style.background = s.color_mode !== "gokkusagi" && lum < 90 ? "#d9d9d6" : "";
+  }
+
+  function renderSongOffset() {
+    const key = status.song_key;
+    const v = key ? (s.song_offsets || {})[key] || 0 : 0;
+    const input = $("song_offset");
+    input.value = v;
+    input.style.setProperty("--p", ((v - input.min) / (input.max - input.min)) * 100 + "%");
+    $("song_offset_val").textContent = (v > 0 ? "+" : "") + v + " ms";
+    $("song-offset-row").classList.toggle("off", !key);
+    $("song-offset-hint").textContent = key ? `For ${status.title}; added to the general offset.` : "Set while a song is playing, for that song only.";
+  }
+
+  function render() {
+    fontBtn.style.fontFamily = ff(s.font_family);
+    fontBtn.style.fontWeight = s.font_weight;
+    fontBtn.title = s.font_family;
+    for (const b of stylesEl.children) b.setAttribute("aria-pressed", String(b.dataset.id === s.style));
+    for (const input of document.querySelectorAll("input[type=range]:not([data-opt]):not(.hue):not(.custom)")) {
+      input.value = s[input.id];
+      const p = ((s[input.id] - input.min) / (input.max - input.min)) * 100;
+      input.style.setProperty("--p", p + "%");
+      const out = document.querySelector(`.val[data-for="${input.id}"]`);
+      if (out) out.textContent = fmt[input.id](s[input.id]);
+    }
+    for (const seg of document.querySelectorAll(".seg[data-key]")) {
+      for (const b of seg.children) {
+        b.setAttribute("aria-pressed", String(b.value === String(s[seg.dataset.key])));
+      }
+    }
+    if (editing >= s.colors.length) closePicker();
+    renderPalette();
+    if (!picker.hidden) syncPicker();
+    $("palette-row").hidden = s.color_mode === "gokkusagi";
+    $("palette-label").textContent = multi() ? "Colors" : "Color";
+    for (const r of document.querySelectorAll(".mode-row")) r.hidden = r.dataset.mode !== s.color_mode;
+    // Style options
+    $("so-name").textContent = (STYLES.find(([id]) => id === s.style) || [, s.style])[1];
+    const o = opts();
+    for (const input of document.querySelectorAll("input[data-opt]")) {
+      const v = o[input.dataset.opt];
+      input.value = v;
+      input.style.setProperty("--p", ((v - input.min) / (input.max - input.min)) * 100 + "%");
+      document.querySelector(`.val[data-for="${input.id}"]`).textContent = fmt[input.id](v);
+    }
+    $("glow-size-row").classList.toggle("off", o.glow === 0);
+    $("so_scatter").checked = !!o.scatter;
+    $("copies-row").classList.toggle("off", !o.scatter);
+    $("so_copy_styles").checked = !!o.copy_styles;
+    $("copy-styles-row").classList.toggle("off", !o.scatter || o.copies === 0);
+    // Font mode
+    for (const r of document.querySelectorAll(".font-row")) r.hidden = !r.dataset.modes.split(" ").includes(s.font_mode);
+    renderFontPalette();
+    $("show_next").checked = s.show_next;
+    for (const k of ["title_card", "gap_dots", "hide_fullscreen", "src_spotify", "src_apple", "src_ytmusic", "src_browser"]) $(k).checked = !!s[k];
+    $("outline-color-row").classList.toggle("off", o.outline === 0);
+    for (const b of $("outline-seg").children) b.setAttribute("aria-pressed", String(b.value === String(o.outline_color)));
+    $("so_shake").checked = !!o.shake;
+    $("so_shake-row").classList.toggle("off", o.react === 0);
+    $("so_shake_wall").checked = !!o.shake_wall;
+    $("so_shake_icons").checked = !!o.shake_icons;
+    $("so_shake_wall-row").classList.toggle("off", o.react === 0);
+    $("so_shake_icons-row").classList.toggle("off", o.react === 0);
+    for (const r of ["so_desk_thresh-row", "so_desk_power-row"]) $(r).classList.toggle("off", o.react === 0 || !(o.shake_wall || o.shake_icons));
+    renderPresets();
+    renderSongOffset();
+    $("next-row").classList.toggle("off", !s.show_next);
+    renderPreview();
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>

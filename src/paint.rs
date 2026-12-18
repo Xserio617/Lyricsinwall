@@ -6,8 +6,10 @@
 //! - red (R): shadow opacity (erased by itself where it falls under the text)
 //!
 //! This applies the color mode (solid, gradient, spread, rainbow) and, if wanted,
-//! adds a neon glow from a blurred copy of the text.
+//! adds a neon glow from a blurred copy of the text. Glass panels (a blurred copy of the
+//! wallpaper behind the text) are painted under the text here too.
 
+use crate::desktop::WallSample;
 use crate::settings::Settings;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -48,9 +50,289 @@ pub struct Look {
     pub glitch: f32,
     /// Backdrop opacity (0–1).
     pub backdrop: f32,
+    /// Glass panel behind the text, if a theme is on.
+    pub theme: Option<Theme>,
+    /// Glass panel behind the text (fixed to the text area).
+    pub panel: Option<Theme>,
+    /// Arc the current line bends along (−1…1, 0 = straight).
+    pub curve: f32,
+}
+
+/// How glass letters look (a texture on the text itself).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Theme {
+    /// Blur radius, in wallpaper-copy pixels.
+    pub blur: usize,
+    /// Color mixed over the blurred wallpaper, and how much.
+    pub tint: [f32; 3],
+    pub tint_a: f32,
+    /// Strength of the light caught by the edges of the letters.
+    pub rim: f32,
+    /// How much the letters bend what is behind them (the "liquid" lens edge).
+    pub refract: f32,
+    /// Saturation of what shows through (1 = unchanged).
+    pub sat: f32,
+    /// How much of the text's own color tints the glass.
+    pub own: f32,
+    /// Soft shadow under a panel.
+    pub shade: f32,
+}
+
+impl Theme {
+    pub fn of(id: &str, blur: f32) -> Option<Theme> {
+        let b = blur.clamp(0.0, 1.0);
+        Some(match id {
+            "glass" => Theme { blur: (1.0 + 5.0 * b) as usize, tint: [1.0; 3], tint_a: 0.06, rim: 1.0, refract: 1.4, sat: 1.4, own: 0.08, shade: 0.0 },
+            "frost" => Theme { blur: (3.0 + 8.0 * b) as usize, tint: [0.97, 0.98, 1.0], tint_a: 0.45, rim: 0.6, refract: 0.4, sat: 1.05, own: 0.15, shade: 0.0 },
+            "smoke" => Theme { blur: (2.0 + 6.0 * b) as usize, tint: [0.03, 0.035, 0.045], tint_a: 0.5, rim: 0.7, refract: 0.6, sat: 1.15, own: 0.12, shade: 0.0 },
+            _ => return None,
+        })
+    }
+
+    /// The same looks as a panel behind the text.
+    pub fn panel(id: &str, blur: f32) -> Option<Theme> {
+        let b = blur.clamp(0.0, 1.0);
+        Some(match id {
+            "glass" => Theme { blur: (2.0 + 7.0 * b) as usize, tint: [1.0; 3], tint_a: 0.07, rim: 0.9, refract: 1.0, sat: 1.3, own: 0.0, shade: 0.22 },
+            "frost" => Theme { blur: (4.0 + 11.0 * b) as usize, tint: [0.97, 0.98, 1.0], tint_a: 0.34, rim: 0.45, refract: 0.35, sat: 1.05, own: 0.0, shade: 0.16 },
+            "smoke" => Theme { blur: (3.0 + 9.0 * b) as usize, tint: [0.03, 0.035, 0.045], tint_a: 0.52, rim: 0.4, refract: 0.6, sat: 1.15, own: 0.0, shade: 0.3 },
+            _ => return None,
+        })
+    }
+}
+
+/// A rounded panel on screen (screen pixels): center, half size, corner radius, opacity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panel {
+    pub cx: f32,
+    pub cy: f32,
+    pub hw: f32,
+    pub hh: f32,
+    pub radius: f32,
+    pub alpha: f32,
+}
+
+impl Panel {
+    /// Around a text box (x, y, w, h), padded for the given font size.
+    pub fn around((x, y, w, h): (f32, f32, f32, f32), font_px: f32, alpha: f32) -> Panel {
+        let (px, py) = (font_px * 0.6, font_px * 0.32);
+        let (hw, hh) = (w / 2.0 + px, h / 2.0 + py);
+        Panel { cx: x + w / 2.0, cy: y + h / 2.0, hw, hh, radius: hh.min(font_px * 0.9), alpha }
+    }
+
+    /// How far outside the panel its shadow reaches.
+    pub fn shadow_reach(&self) -> f32 {
+        self.hh * 0.6 + 4.0
+    }
+
+    /// Screen box covering the panel and its shadow: (x0, y0, x1, y1).
+    pub fn bounds(&self) -> (f32, f32, f32, f32) {
+        let m = self.shadow_reach();
+        (self.cx - self.hw - m, self.cy - self.hh - m, self.cx + self.hw + m, self.cy + self.hh + m * 1.4)
+    }
+}
+
+/// The wallpaper copy blurred for glass: what shows through the letters.
+pub struct WallBlur {
+    x: f32,
+    y: f32,
+    /// Copy pixels per screen pixel.
+    kx: f32,
+    ky: f32,
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+    pub radius: usize,
+}
+
+impl WallBlur {
+    pub fn new(ws: &WallSample, radius: usize) -> WallBlur {
+        let (w, h) = (ws.w as usize, ws.h as usize);
+        let mut px = ws.px.clone();
+        if radius > 0 {
+            let mut tmp = vec![0u8; px.len()];
+            for _ in 0..3 {
+                box_u8(&px, &mut tmp, w, h, radius, true);
+                box_u8(&tmp, &mut px, w, h, radius, false);
+            }
+        }
+        WallBlur { x: ws.x as f32, y: ws.y as f32, kx: ws.w as f32 / ws.sw as f32, ky: ws.h as f32 / ws.sh as f32, w, h, px, radius }
+    }
+
+    /// Color at a screen point (bilinear), r g b in 0–1.
+    pub fn at(&self, sx: f32, sy: f32) -> [f32; 3] {
+        let u = ((sx - self.x) * self.kx - 0.5).clamp(0.0, (self.w - 1) as f32);
+        let v = ((sy - self.y) * self.ky - 0.5).clamp(0.0, (self.h - 1) as f32);
+        let (x0, y0) = (u as usize, v as usize);
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let (fx, fy) = (u - x0 as f32, v - y0 as f32);
+        let p = |x: usize, y: usize, c: usize| self.px[(y * self.w + x) * 4 + c] as f32;
+        let mut out = [0.0; 3];
+        for (i, c) in [2usize, 1, 0].into_iter().enumerate() {
+            let top = p(x0, y0, c) + (p(x1, y0, c) - p(x0, y0, c)) * fx;
+            let bot = p(x0, y1, c) + (p(x1, y1, c) - p(x0, y1, c)) * fx;
+            out[i] = (top + (bot - top) * fy) / 255.0;
+        }
+        out
+    }
+
+    /// Average color over a screen box (x0, y0, x1, y1).
+    pub fn mean(&self, (x0, y0, x1, y1): (f32, f32, f32, f32)) -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let n = 12;
+        for j in 0..n {
+            for i in 0..n {
+                let c = self.at(x0 + (x1 - x0) * (i as f32 + 0.5) / n as f32, y0 + (y1 - y0) * (j as f32 + 0.5) / n as f32);
+                for k in 0..3 {
+                    sum[k] += c[k];
+                }
+            }
+        }
+        sum.map(|v| v / (n * n) as f32)
+    }
+}
+
+/// Box blur of BGRX pixels along rows (`horizontal`) or columns; edges repeat.
+fn box_u8(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizontal: bool) {
+    let (len, lines) = if horizontal { (w, h) } else { (h, w) };
+    let idx = |line: usize, i: usize| if horizontal { (line * w + i) * 4 } else { (i * w + line) * 4 };
+    let n = (2 * r + 1) as u32;
+    for line in 0..lines {
+        let mut acc = [0u32; 3];
+        let get = |i: isize| idx(line, i.clamp(0, len as isize - 1) as usize);
+        for i in -(r as isize)..=(r as isize) {
+            let p = get(i);
+            for c in 0..3 {
+                acc[c] += src[p + c] as u32;
+            }
+        }
+        for i in 0..len {
+            let o = idx(line, i);
+            for c in 0..3 {
+                dst[o + c] = (acc[c] / n) as u8;
+            }
+            let (add, sub) = (get(i as isize + r as isize + 1), get(i as isize - r as isize));
+            for c in 0..3 {
+                acc[c] = acc[c] + src[add + c] as u32 - src[sub + c] as u32;
+            }
+        }
+    }
+}
+
+/// Colors that stand out from a background color: light text on dark, dark text on light,
+/// tinted with the background's hue. `dark_before` keeps the previous choice near the middle
+/// so the text does not flip back and forth. Returns the palette and whether the text is dark.
+pub fn auto_palette(bg: [f32; 3], dark_before: bool) -> (Vec<[f32; 3]>, bool) {
+    let l = 0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2];
+    let dark = if dark_before { l > 0.47 } else { l > 0.6 };
+    let (h, s) = {
+        let mx = bg[0].max(bg[1]).max(bg[2]);
+        let mn = bg[0].min(bg[1]).min(bg[2]);
+        let d = mx - mn;
+        let h = if d <= 1e-4 {
+            0.0
+        } else if mx == bg[0] {
+            ((bg[1] - bg[2]) / d).rem_euclid(6.0) / 6.0
+        } else if mx == bg[1] {
+            ((bg[2] - bg[0]) / d + 2.0) / 6.0
+        } else {
+            ((bg[0] - bg[1]) / d + 4.0) / 6.0
+        };
+        (h, if mx > 0.0 { d / mx } else { 0.0 })
+    };
+    let pal = if dark {
+        let s0 = (s * 0.7 + 0.2).min(0.8) * (s > 0.06) as u8 as f32;
+        vec![hsv(h, s0, 0.15), hsv(h + 0.07, (s0 + 0.15).min(0.85), 0.28), hsv(h - 0.07, s0, 0.22)]
+    } else {
+        let s0 = (s * 0.35).min(0.3);
+        vec![hsv(h, s0, 0.98), hsv(h + 0.08, (s0 + 0.2).min(0.45), 1.0), hsv(h - 0.08, (s0 + 0.12).min(0.4), 0.95)]
+    };
+    (pal, dark)
+}
+
+/// Paints a glass panel under what is already in `rows` (premultiplied BGRA).
+/// `origin`: screen position of the first pixel of the rows.
+pub fn glass(theme: &Theme, rows: &mut [&mut [u8]], w: usize, origin: (f32, f32), p: &Panel, wall: Option<&WallBlur>, scale: f32) {
+    if p.alpha <= 0.003 {
+        return;
+    }
+    let h = rows.len();
+    let (bx0, by0, bx1, by1) = p.bounds();
+    let xs = ((bx0 - origin.0).floor().max(0.0) as usize, ((bx1 - origin.0).ceil().max(0.0) as usize).min(w));
+    let ys = ((by0 - origin.1).floor().max(0.0) as usize, ((by1 - origin.1).ceil().max(0.0) as usize).min(h));
+    let r = p.radius.min(p.hw).min(p.hh);
+    let edge = (p.hh.min(r * 1.4) * 0.85).max(2.0);
+    let shr = p.shadow_reach();
+    let light = (-0.45f32, -0.89f32);
+    for y in ys.0..ys.1 {
+        let row = &mut rows[y];
+        for x in xs.0..xs.1 {
+            let (lx, ly) = (origin.0 + x as f32 + 0.5 - p.cx, origin.1 + y as f32 + 0.5 - p.cy);
+            let (qx, qy) = (lx.abs() - p.hw + r, ly.abs() - p.hh + r);
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let sd = outside + qx.max(qy).min(0.0) - r;
+            let px = &mut row[x * 4..x * 4 + 4];
+            let ta = px[3] as f32 / 255.0;
+            if sd > 0.5 {
+                // Soft shadow, a little lower than the panel.
+                let (qx2, qy2) = (lx.abs() - p.hw + r, (ly - shr * 0.25).abs() - p.hh + r);
+                let sd2 = (qx2.max(0.0).powi(2) + qy2.max(0.0).powi(2)).sqrt() + qx2.max(qy2).min(0.0) - r;
+                let t = (1.0 - sd2.max(0.0) / shr).clamp(0.0, 1.0);
+                let sa = theme.shade * p.alpha * t * t;
+                if sa > 0.003 {
+                    px[3] = ((ta + sa * (1.0 - ta)) * 255.0).round().min(255.0) as u8;
+                }
+                continue;
+            }
+            let cov = (0.5 - sd).clamp(0.0, 1.0) * p.alpha;
+            // Outward normal.
+            let (nx, ny) = if qx > 0.0 || qy > 0.0 {
+                let (ax, ay) = (qx.max(0.0) * lx.signum(), qy.max(0.0) * ly.signum());
+                let l = (ax * ax + ay * ay).sqrt().max(1e-4);
+                (ax / l, ay / l)
+            } else if qx > qy {
+                (lx.signum(), 0.0)
+            } else {
+                (0.0, ly.signum())
+            };
+            let te = (1.0 + sd / edge).clamp(0.0, 1.0);
+            // The rim bends the view inward, like the edge of a lens.
+            let bend = te.powf(2.2) * edge * 0.6 * theme.refract;
+            let (sx, sy) = (origin.0 + x as f32 + 0.5 - nx * bend, origin.1 + y as f32 + 0.5 - ny * bend);
+            let (mut c, cov) = match wall {
+                Some(wb) => (wb.at(sx, sy), cov),
+                None => (theme.tint, cov * 0.55),
+            };
+            let lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            for v in &mut c {
+                *v = (lum + (*v - lum) * theme.sat).clamp(0.0, 1.0);
+            }
+            for i in 0..3 {
+                c[i] = c[i] * (1.0 - theme.tint_a) + theme.tint[i] * theme.tint_a;
+            }
+            // Light caught by the rim: strongest on the side facing the light, a softer
+            // reflection on the opposite side, and a thin bright edge all around.
+            let facing = nx * light.0 + ny * light.1;
+            let hl = te.powi(4) * theme.rim * (0.55 * facing.max(0.0) + 0.22 * (-facing).max(0.0))
+                + (1.0 + sd / (1.3 * scale)).clamp(0.0, 1.0) * 0.28 * theme.rim;
+            for v in &mut c {
+                *v += (1.0 - *v) * hl.min(1.0);
+            }
+            let keep = 1.0 - ta;
+            px[0] = (px[0] as f32 + c[2] * cov * keep * 255.0).round().min(255.0) as u8;
+            px[1] = (px[1] as f32 + c[1] * cov * keep * 255.0).round().min(255.0) as u8;
+            px[2] = (px[2] as f32 + c[0] * cov * keep * 255.0).round().min(255.0) as u8;
+            px[3] = ((ta + cov * keep) * 255.0).round().min(255.0) as u8;
+        }
+    }
 }
 
 impl Look {
+    /// Blur radius of the wallpaper copy for glass (the panel's if there is one).
+    pub fn blur_radius(&self) -> Option<usize> {
+        self.panel.or(self.theme).map(|t| t.blur)
+    }
+
     pub fn from(s: &Settings) -> Self {
         let mode = match s.color_mode.as_str() {
             "gecis" => Mode::Gradient(match s.grad_dir.as_str() {
@@ -78,6 +360,9 @@ impl Look {
             },
             glitch: o.glitch,
             backdrop: o.backdrop,
+            theme: Theme::of(&s.theme, s.theme_blur),
+            panel: Theme::panel(&s.panel, s.theme_blur),
+            curve: s.curve,
         }
     }
 
@@ -370,6 +655,88 @@ impl Composer {
         }
     }
 
+    /// Glass letters: replaces the text's fill (where `mask`, the text coverage taken before
+    /// `compose`, is set) with the wallpaper behind it, bent near the edges like a lens, with
+    /// light caught on the edges facing up-left and a little shade on the others. The shadow
+    /// and glow around the letters stay as they are.
+    /// `origin`: screen position of the region's first pixel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glass_text(&mut self, t: &Theme, rows: &mut [&mut [u8]], mask: &[u8], w: usize, origin: (f32, f32), wall: Option<&WallBlur>, font_px: f32) {
+        let h = rows.len();
+        if w == 0 || h == 0 || mask.len() < w * h {
+            return;
+        }
+        // Height of the glass: the coverage blurred, so it rises smoothly from the edges inward.
+        let r = ((font_px * 0.045).round() as usize).max(1);
+        self.ga.clear();
+        self.ga.extend(mask[..w * h].iter().map(|&m| m as f32 / 255.0));
+        self.tmp_a.resize(w * h, 0.0);
+        for _ in 0..2 {
+            box_h(&self.ga, &mut self.tmp_a, w, h, r);
+            box_v(&self.tmp_a, &mut self.ga, w, h, r);
+        }
+        let hg = &self.ga;
+        // Steepest slope of the blurred height is about 1 / (2r + 1) per pixel at an edge.
+        let slope = 2.0 * r as f32 + 1.0;
+        let bend = font_px * 0.4 * t.refract;
+        let light = (-0.45f32, -0.89f32);
+        for (y, row) in rows.iter_mut().enumerate() {
+            for x in 0..w {
+                let m = mask[y * w + x];
+                if m == 0 {
+                    continue;
+                }
+                let m = m as f32 / 255.0;
+                let px = &mut row[x * 4..x * 4 + 4];
+                let a = px[3] as f32 / 255.0;
+                // The text's own color (premultiplied, mostly text where the mask is full).
+                let own = if a > 0.0 { [px[2] as f32 / 255.0 / a, px[1] as f32 / 255.0 / a, px[0] as f32 / 255.0 / a] } else { [1.0; 3] };
+                let at = |xx: usize, yy: usize| hg[yy * w + xx];
+                let (xl, xr) = (x.saturating_sub(1), (x + 1).min(w - 1));
+                let (yu, yd) = (y.saturating_sub(1), (y + 1).min(h - 1));
+                // Slope, scaled to about 1 at the edges; points inward.
+                let gx = (at(xr, y) - at(xl, y)) * 0.5 * slope;
+                let gy = (at(x, yd) - at(x, yu)) * 0.5 * slope;
+                let g = (gx * gx + gy * gy).sqrt().min(1.0);
+                // How deep inside the letter (0 at the edge, 1 in the middle of a stroke).
+                let depth = ((at(x, y) - 0.5) * 2.0).clamp(0.0, 1.0);
+                let (sx, sy) = (origin.0 + x as f32 + 0.5 - gx * bend, origin.1 + y as f32 + 0.5 - gy * bend);
+                let mut c = match wall {
+                    Some(wb) => wb.at(sx, sy),
+                    None => own,
+                };
+                let lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                for v in &mut c {
+                    *v = (lum + (*v - lum) * t.sat).clamp(0.0, 1.0);
+                }
+                for i in 0..3 {
+                    c[i] = c[i] * (1.0 - t.tint_a) + t.tint[i] * t.tint_a;
+                    c[i] = c[i] * (1.0 - t.own) + own[i].min(1.0) * t.own;
+                }
+                // Outward normal against the light: edges facing up-left catch it, the others
+                // are a little darker, which gives the letters their volume.
+                let (nx, ny) = if g > 1e-4 { (-gx / g, -gy / g) } else { (0.0, 0.0) };
+                let facing = nx * light.0 + ny * light.1;
+                // Bright edge on the lit side, a softer reflection on the other, a slight lift
+                // in the body (light passing through the glass) and a darker band just inside
+                // the edge, which outlines the letter.
+                let rim = g.powf(1.5);
+                let hl = (t.rim * rim * (1.0 * facing.max(0.0) + 0.55 * (-facing).max(0.0) + 0.2)).min(1.0);
+                let band = t.rim * 0.22 * g * (1.0 - g) * 4.0 * (1.0 - depth);
+                let lift = 0.06 * t.rim * depth;
+                for v in &mut c {
+                    *v = *v * (1.0 - band) + (1.0 - *v) * lift;
+                    *v = (*v + (1.0 - *v) * hl).clamp(0.0, 1.0);
+                }
+                let keep = 1.0 - m;
+                px[0] = (c[2] * m * 255.0 + px[0] as f32 * keep).round().min(255.0) as u8;
+                px[1] = (c[1] * m * 255.0 + px[1] as f32 * keep).round().min(255.0) as u8;
+                px[2] = (c[0] * m * 255.0 + px[2] as f32 * keep).round().min(255.0) as u8;
+                px[3] = ((m + a * keep) * 255.0).round().min(255.0) as u8;
+            }
+        }
+    }
+
     /// Readability backdrop: a soft-edged dark patch from a very blurred copy of the text,
     /// under everything.
     fn backdrop(&mut self, look: &Look, rows: &mut [&mut [u8]], w: usize, font_px: f32) {
@@ -555,7 +922,7 @@ mod tests {
     use super::*;
 
     fn look(mode: Mode, n: usize) -> Look {
-        Look { palette: vec![[1.0; 3]; n], mode, alpha: [1.0; 2], shadow: 0.0, glow: 0.0, glow_size: 0.5, layered: false, outline: 0.0, outline_color: [0.0; 3], glitch: 0.0, backdrop: 0.0 }
+        Look { palette: vec![[1.0; 3]; n], mode, alpha: [1.0; 2], shadow: 0.0, glow: 0.0, glow_size: 0.5, layered: false, theme: None, panel: None, curve: 0.0, outline: 0.0, outline_color: [0.0; 3], glitch: 0.0, backdrop: 0.0 }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 mod audio;
 mod desktop;
+mod editor;
 mod lyrics;
 mod media;
 mod overlay;
@@ -42,6 +43,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 /// Sent to the running instance when started a second time: open the settings.
 const WM_OPEN_SETTINGS: u32 = WM_APP + 2;
 const ID_SETTINGS: usize = 4;
+const ID_EDIT: usize = 5;
 const ID_TOGGLE: usize = 1;
 const ID_AUTOSTART: usize = 2;
 const ID_QUIT: usize = 3;
@@ -59,6 +61,8 @@ struct App {
     meter: Arc<audio::Meter>,
     /// Desktop shake (wallpaper and icons).
     desk: desktop::Shaker,
+    /// Copy of the wallpaper for glass panels and automatic colors (only while needed).
+    wall: desktop::WallSampler,
     /// When the last desktop shake started, and the previous beat value.
     desk_kick: Option<Instant>,
     last_beat: f32,
@@ -103,6 +107,9 @@ fn main() -> windows::core::Result<()> {
     }
     if let Some(i) = args.iter().position(|a| a == "--snapshot") {
         return snapshot::run(args.get(i + 1).map(String::as_str).unwrap_or("snapshots"));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--snapshot-wall") {
+        return snapshot::run_on_wallpaper(args.get(i + 1).map(String::as_str).unwrap_or("snapshots"));
     }
     unsafe {
         // Single instance.
@@ -156,6 +163,7 @@ fn main() -> windows::core::Result<()> {
                 shared,
                 meter,
                 desk: desktop::Shaker::new(),
+                wall: desktop::WallSampler::default(),
                 desk_kick: None,
                 last_beat: 0.0,
                 overlay: Overlay::new(hwnd, &settings).ok(),
@@ -183,6 +191,9 @@ fn main() -> windows::core::Result<()> {
         SetTimer(Some(hwnd), TIMER_ID, 100, None);
         if std::env::args().any(|a| a == "--settings") {
             open_settings();
+        }
+        if std::env::args().any(|a| a == "--edit-position") {
+            open_editor();
         }
 
         let mut msg = MSG::default();
@@ -215,7 +226,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             // Stay at desktop level: never rise above any window.
-            WM_WINDOWPOSCHANGING => {
+            WM_WINDOWPOSCHANGING if !editor::is_open() => {
                 let pos = &mut *(lp.0 as *mut WINDOWPOS);
                 pos.hwndInsertAfter = HWND_BOTTOM;
                 pos.flags &= !SWP_NOZORDER;
@@ -224,6 +235,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
                 APP.with(|a| {
                     if let Some(app) = a.borrow_mut().as_mut() {
+                        // The wallpaper may have changed too.
+                        app.wall.invalidate();
                         rebuild_overlay(app);
                     }
                 });
@@ -306,7 +319,7 @@ fn target_lines(st: &Shared, s: &Settings) -> (String, String) {
 /// Advances one frame. Returns the status for the settings window, if any.
 fn tick(app: &mut App) -> Option<(HWND, String)> {
     let mut outgoing = None;
-    let (lines, song_ms, seed, card, playing) = {
+    let (lines, song_ms, seed, card, playing, cover, progress) = {
         let st = app.shared.lock().unwrap();
         if app.last_status_at.elapsed().as_millis() >= 250 {
             app.last_status_at = Instant::now();
@@ -328,6 +341,10 @@ fn tick(app: &mut App) -> Option<(HWND, String)> {
             (Some(_), Lyrics::Instrumental) => Arc::new(vec![Line { time_ms: 0, text: "♪".into(), ..Default::default() }]),
             _ => Arc::new(Vec::new()),
         };
+        // While the position is being edited, show sample lines when nothing is playing.
+        let editing = editor::is_open();
+        let sample = editing && lines.is_empty();
+        let lines = if sample { sample_lines() } else { lines };
         let mut h = std::collections::hash_map::DefaultHasher::new();
         if let Some(t) = &st.track {
             t.title.hash(&mut h);
@@ -337,11 +354,14 @@ fn tick(app: &mut App) -> Option<(HWND, String)> {
         // Title card: the first few seconds after the song changes.
         let age = st.track_since.elapsed().as_secs_f32();
         let card = match &st.track {
+            _ if editing => None,
             Some(t) if app.settings.title_card && age < styles::CARD_SECS => Some((t.title.clone(), t.artist.clone(), age)),
             _ => None,
         };
-        (lines, st.now_ms() + app.settings.offset_for(&key), h.finish(), card, st.playing)
+        let song_ms = if sample { 6_500 } else { st.now_ms() + app.settings.offset_for(&key) };
+        (lines, song_ms, h.finish(), card, st.playing || editing, st.cover.clone(), st.progress())
     };
+    let editing = editor::is_open();
     if !app.visible {
         return outgoing;
     }
@@ -365,7 +385,9 @@ fn tick(app: &mut App) -> Option<(HWND, String)> {
         app.fullscreen = overlay::fullscreen_on(ov.monitor);
     }
     let paused_for = app.paused_at.map_or(0.0, |t| t.elapsed().as_secs_f32());
-    let target = if app.fullscreen {
+    let target = if editing {
+        1.0
+    } else if app.fullscreen {
         0.0
     } else if paused_for > 2.0 {
         match s.paused.as_str() {
@@ -382,6 +404,10 @@ fn tick(app: &mut App) -> Option<(HWND, String)> {
     }
     let fading = app.fade != target;
 
+    let has_cover = cover.is_some();
+    ov.set_cover(cover);
+    let want_wall = ov.wants_wall() && app.fade > 0.0;
+    ov.set_wall(app.wall.poll(want_wall, !app.desk.active()));
     app.meter.enabled.store(s.style_opts().react > 0.0 && playing && app.fade > 0.0, std::sync::atomic::Ordering::Relaxed);
     let ctx = styles::Ctx {
         lines: &lines,
@@ -393,6 +419,8 @@ fn tick(app: &mut App) -> Option<(HWND, String)> {
         scale: ov.scale,
         card: card.as_ref().map(|(t, a, age)| (t.as_str(), a.as_str(), *age)),
         audio: app.meter.read(),
+        progress,
+        has_cover,
     };
     let au = ctx.audio;
     let mut out = styles::frame(&ctx, ov);
@@ -433,13 +461,17 @@ fn tick(app: &mut App) -> Option<(HWND, String)> {
     };
     if app.fade < 0.01 {
         out.blocks.clear();
+        out.shapes.clear();
         out.animating = false;
     } else if app.fade < 1.0 {
         for b in &mut out.blocks {
             b.fx.alpha *= app.fade;
         }
+        for sh in &mut out.shapes {
+            sh.alpha *= app.fade;
+        }
     }
-    let _ = ov.draw(&out.blocks, wall);
+    let _ = ov.draw(&out.blocks, &out.shapes, wall);
 
     // ~60 fps while animating, ~30 if only colors flow, otherwise an occasional check.
     let want = if out.animating || fading || shaking || app.desk.active() {
@@ -507,6 +539,7 @@ fn show_menu(hwnd: HWND) {
         let visible = APP.with(|a| a.borrow().as_ref().map(|a| a.visible).unwrap_or(true));
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings…"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_EDIT, w!("Edit position…"));
         // Presets: switch in one click (the applied one is checked).
         let (names, active) = APP.with(|a| {
             a.borrow().as_ref().map_or((Vec::new(), None), |a| {
@@ -547,6 +580,7 @@ fn show_menu(hwnd: HWND) {
 
         match cmd.0 as usize {
             ID_SETTINGS => open_settings(),
+            ID_EDIT => open_editor(),
             ID_TOGGLE => toggle(hwnd),
             ID_AUTOSTART => set_autostart(!autostart_enabled()),
             ID_QUIT => {
@@ -651,9 +685,80 @@ fn open_settings() {
     }
 }
 
-/// Message from the page: {"type":"update","settings":{...}}
+fn sample_lines() -> Arc<Vec<Line>> {
+    Arc::new(vec![
+        Line { time_ms: 1_000, text: "The line before shows up here".into(), ..Default::default() },
+        Line { time_ms: 5_000, text: "Your lyrics will be right here".into(), ..Default::default() },
+        Line { time_ms: 9_000, text: "with the next line below".into(), ..Default::default() },
+    ])
+}
+
+/// Opens the on-screen position editor over the lyrics screen.
+fn open_editor() {
+    let opts = APP.with(|a| {
+        let g = a.borrow();
+        let app = g.as_ref()?;
+        let ov = app.overlay.as_ref()?;
+        let s = &app.settings;
+        Some(editor::Opts {
+            area: ov.area,
+            scale: ov.scale,
+            size: s.size as f32,
+            show_next: s.show_next,
+            show_prev: s.show_prev,
+            pos: (s.anchor_x, s.anchor_y, s.width),
+        })
+    });
+    let Some(o) = opts else { return };
+    editor::open(o, set_position);
+    // The lyrics come above the windows while editing, right under the editor.
+    if let (Some(h), Some(ed)) = (APP.with(|a| a.borrow().as_ref().map(|a| a.hwnd)), editor::hwnd()) {
+        unsafe {
+            let _ = SetWindowPos(h, Some(ed), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// From the editor: the text box moved (`finished` when it closes).
+fn set_position((x, y, w): editor::Pos, finished: bool) {
+    let msg = APP.with(|a| {
+        let Ok(mut g) = a.try_borrow_mut() else { return None };
+        let app = g.as_mut()?;
+        let mut new = app.settings.clone();
+        new.anchor_x = x;
+        new.anchor_y = y;
+        new.width = w;
+        apply_settings(app, new.sanitized());
+        tick(app);
+        if !finished {
+            return None;
+        }
+        app.dirty_since = Some(Instant::now());
+        let win = find(settings_window::CLASS)?;
+        Some((win, app.hwnd, serde_json::json!({ "apply_settings": app.settings }).to_string()))
+    });
+    if finished {
+        save_if_dirty(true);
+        // Back to desktop level.
+        if let Some(h) = APP.with(|a| a.borrow().as_ref().map(|a| a.hwnd)) {
+            unsafe {
+                let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+    if let Some((win, from, json)) = msg {
+        send_copydata(win, from, COPY_STATUS, &json);
+    }
+}
+
+/// Message from the page: {"type":"update","settings":{...}} or {"type":"edit_position"}
 pub fn on_settings_message(body: &str) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else { return };
+    if v.get("type").and_then(|t| t.as_str()) == Some("edit_position") {
+        open_editor();
+        return;
+    }
     if v.get("type").and_then(|t| t.as_str()) != Some("update") {
         return;
     }
@@ -702,27 +807,13 @@ fn apply_settings(app: &mut App, new: Settings) {
                 || o.size != new.size
                 || o.monitor != new.monitor
         };
-        // Color, opacity, shadow, glow: the renderer is updated in place.
-        let look_changed = {
-            let o = &app.settings;
-            o.colors != new.colors
-                || o.color_mode != new.color_mode
-                || o.grad_dir != new.grad_dir
-                || o.dist_unit != new.dist_unit
-                || o.dist_order != new.dist_order
-                || o.rainbow_speed != new.rainbow_speed
-                || o.main_alpha != new.main_alpha
-                || o.next_alpha != new.next_alpha
-                || o.shadow != new.shadow
-                || o.style != new.style
-                || o.style_opts() != new.style_opts()
-        };
         app.settings = new;
         app.shared.lock().unwrap().allowed = app.settings.sources();
         app.dirty_since = Some(Instant::now());
         if needs_rebuild {
             rebuild_overlay(app);
-        } else if look_changed {
+        } else {
+            // Colors, opacity, shadow, glow, glass…: the renderer is updated in place.
             if let Some(ov) = app.overlay.as_mut() {
                 ov.set_look(&app.settings);
             }

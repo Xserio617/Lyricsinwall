@@ -313,6 +313,19 @@
     font: 13px "Segoe UI", sans-serif; outline: none;
   }
 
+  /* Color themes */
+  .themes { display: flex; flex-wrap: wrap; gap: 6px; }
+  .theme-chip {
+    display: inline-flex; align-items: center; gap: 7px;
+    height: 28px; padding: 0 10px 0 6px;
+    color: var(--fg); background: var(--field);
+    border: 1px solid var(--field-line); border-radius: 5px;
+    font: 12px/1 "Segoe UI", sans-serif; cursor: pointer;
+  }
+  .theme-chip i { width: 16px; height: 16px; border-radius: 50%; }
+  .theme-chip:hover { border-color: var(--fg); }
+  .theme-chip[aria-pressed=true] { border-color: var(--fg); box-shadow: inset 0 0 0 1px var(--fg); }
+
   /* Font palette */
   .font-chip {
     position: relative;
@@ -478,6 +491,19 @@
   <section>
     <h2>Appearance</h2>
     <div class="row">
+      <label>Colors from</label>
+      <div class="ctl">
+        <div class="seg" data-key="color_source">
+          <button value="palette">My colors</button><button value="cover">Album cover</button><button value="auto">Auto</button>
+        </div>
+      </div>
+    </div>
+    <p class="hint" id="source-hint"></p>
+    <div class="row" id="themes-row">
+      <label>Color themes</label>
+      <div class="ctl themes" id="themes"></div>
+    </div>
+    <div class="row">
       <label>Color mode</label>
       <div class="ctl">
         <div class="seg" data-key="color_mode">
@@ -518,6 +544,26 @@
       <div class="ctl"><input type="range" id="rainbow_speed" min="0" max="1" step="0.01"><span class="val" data-for="rainbow_speed"></span></div>
     </div>
     <div class="row">
+      <label>Text texture</label>
+      <div class="ctl">
+        <div class="seg" data-key="theme">
+          <button value="none">None</button><button value="glass">Liquid glass</button><button value="frost">Frost</button><button value="smoke">Smoke</button>
+        </div>
+      </div>
+    </div>
+    <div class="row">
+      <label>Panel behind</label>
+      <div class="ctl">
+        <div class="seg" data-key="panel">
+          <button value="none">None</button><button value="glass">Liquid glass</button><button value="frost">Frost</button><button value="smoke">Smoke</button>
+        </div>
+      </div>
+    </div>
+    <div class="row" id="theme_blur-row">
+      <label for="theme_blur">Blur</label>
+      <div class="ctl"><input type="range" id="theme_blur" min="0" max="1" step="0.01"><span class="val" data-for="theme_blur"></span></div>
+    </div>
+    <div class="row">
       <label for="main_alpha">Opacity</label>
       <div class="ctl"><input type="range" id="main_alpha" min="0.1" max="1" step="0.01"><span class="val" data-for="main_alpha"></span></div>
     </div>
@@ -541,10 +587,34 @@
       <label for="gap_dots">Instrumental breaks</label>
       <div class="ctl"><span class="switch"><input type="checkbox" id="gap_dots"><span></span></span></div>
     </div>
+    <div class="row" id="cover_card-row">
+      <label for="cover_card">Cover on title card</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="cover_card"><span></span></span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Layout</h2>
+    <div class="row">
+      <label for="curve">Arc</label>
+      <div class="ctl"><input type="range" id="curve" min="-1" max="1" step="0.05"><span class="val" data-for="curve"></span></div>
+    </div>
+    <div class="row">
+      <label for="show_prev">Previous line</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="show_prev"><span></span></span></div>
+    </div>
+    <div class="row">
+      <label for="progress_bar">Song progress</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="progress_bar"><span></span></span></div>
+    </div>
   </section>
 
   <section>
     <h2>Position</h2>
+    <div class="row">
+      <label>On screen</label>
+      <div class="ctl"><button class="preset" id="edit-position">Place it on the desktop…</button></div>
+    </div>
     <div class="row">
       <label for="anchor_x">Horizontal</label>
       <div class="ctl"><input type="range" id="anchor_x" min="0" max="1" step="0.005"><span class="val" data-for="anchor_x"></span></div>
@@ -632,6 +702,10 @@
       <label for="so_glow_size">Spread</label>
       <div class="ctl"><input type="range" id="so_glow_size" data-opt="glow_size" min="0" max="1" step="0.01"><span class="val" data-for="so_glow_size"></span></div>
     </div>
+    <div class="row" id="neon-sign-row">
+      <label for="so_neon_sign">Neon sign flicker</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="so_neon_sign"><span></span></span></div>
+    </div>
     <div class="row" id="so_outline-row">
       <label for="so_outline">Outline</label>
       <div class="ctl"><input type="range" id="so_outline" data-opt="outline" min="0" max="1" step="0.01"><span class="val" data-for="so_outline"></span></div>
@@ -704,6 +778,8 @@
       shadow: 0.35, anchor_x: 0.5, anchor_y: 0.8, width: 0.7, offset_ms: 250,
       song_offsets: {}, paused: "solsun", hide_fullscreen: true, monitor: 0,
       title_card: true, gap_dots: true, presets: [],
+      color_source: "palette", theme: "none", panel: "none", theme_blur: 0.5, curve: 0,
+      show_prev: false, progress_bar: false, cover_card: true,
       src_spotify: true, src_apple: true, src_ytmusic: true, src_browser: true,
       style_opts: {}
     },
@@ -724,6 +800,8 @@
     rainbow_speed: (v) => (v === 0 ? "Still" : pct(v)),
     so_glow: (v) => (v === 0 ? "Off" : pct(v)),
     so_glow_size: pct,
+    theme_blur: pct,
+    curve: (v) => (Math.abs(v) < 0.01 ? "Straight" : (v > 0 ? "Smile " : "Frown ") + Math.round(Math.abs(v) * 100) + "%"),
     so_copies: (v) => (v === 0 ? "None" : String(v)),
     so_outline: (v) => (v === 0 ? "Off" : pct(v)),
     so_glitch: (v) => (v === 0 ? "Off" : pct(v)),
@@ -1124,9 +1202,38 @@
   };
 
   // --- Style options (selected style only) ---
-  const opts = () => ({ glow: 0, glow_size: 0.5, scatter: false, copies: 0, copy_styles: false, outline: 0, outline_color: 0, glitch: 0, backdrop: 0, react: 0, shake: false, shake_wall: false, shake_icons: false, desk_thresh: 0.5, desk_power: 0.5, ...(s.style_opts || {})[s.style] });
+  const opts = () => ({ glow: 0, glow_size: 0.5, scatter: false, copies: 0, copy_styles: false, outline: 0, outline_color: 0, glitch: 0, backdrop: 0, react: 0, shake: false, shake_wall: false, shake_icons: false, desk_thresh: 0.5, desk_power: 0.5, neon_sign: false, ...(s.style_opts || {})[s.style] });
   const setOpt = (k, v) => set("style_opts", { ...(s.style_opts || {}), [s.style]: { ...opts(), [k]: v } });
   $("so_shake").addEventListener("change", (e) => setOpt("shake", e.target.checked));
+  $("so_neon_sign").addEventListener("change", (e) => setOpt("neon_sign", e.target.checked));
+
+  // --- Color themes: a palette in one click ---
+  const THEMES = [
+    ["Sunset", ["#ff5e62", "#ffc371"]],
+    ["Ember", ["#ff7a18", "#ffd166"]],
+    ["Ocean", ["#00c6ff", "#7cf3e1"]],
+    ["Mint", ["#06d6a0", "#f2e6cf"]],
+    ["Forest", ["#a8e063", "#e8f5c8"]],
+    ["Ice", ["#ffffff", "#9fdcff"]],
+    ["Sand", ["#f2e6cf", "#d9a066"]],
+    ["Mono", ["#ffffff", "#b9bcc0"]],
+  ];
+  const themesEl = $("themes");
+  for (const [name, cs] of THEMES) {
+    const b = document.createElement("button");
+    b.className = "theme-chip";
+    b.dataset.cs = cs.join(",");
+    const dot = document.createElement("i");
+    dot.style.background = `linear-gradient(135deg, ${cs[0]} 50%, ${cs[1]} 50%)`;
+    b.append(dot, name);
+    b.addEventListener("click", () => {
+      s.colors = [...cs];
+      if (s.color_mode === "duz" || s.color_mode === "gokkusagi") s.color_mode = "gecis";
+      closePicker();
+      set("colors", s.colors);
+    });
+    themesEl.appendChild(b);
+  }
   $("so_shake_wall").addEventListener("change", (e) => setOpt("shake_wall", e.target.checked));
   $("so_shake_icons").addEventListener("change", (e) => setOpt("shake_icons", e.target.checked));
 
@@ -1244,9 +1351,14 @@
 
   // --- Switches ---
   $("show_next").addEventListener("change", (e) => set("show_next", e.target.checked));
-  for (const k of ["title_card", "gap_dots", "hide_fullscreen", "src_spotify", "src_apple", "src_ytmusic", "src_browser"]) {
+  for (const k of ["title_card", "gap_dots", "hide_fullscreen", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "cover_card", "show_prev", "progress_bar"]) {
     $(k).addEventListener("change", (e) => set(k, e.target.checked));
   }
+
+  // --- Position editor (drawn by the app over the desktop) ---
+  $("edit-position").addEventListener("click", () => {
+    if (window.ipc) window.ipc.postMessage(JSON.stringify({ type: "edit_position" }));
+  });
 
   // --- Reset ---
   $("reset").addEventListener("click", () => {
@@ -1439,7 +1551,19 @@
     for (const r of document.querySelectorAll(".font-row")) r.hidden = !r.dataset.modes.split(" ").includes(s.font_mode);
     renderFontPalette();
     $("show_next").checked = s.show_next;
-    for (const k of ["title_card", "gap_dots", "hide_fullscreen", "src_spotify", "src_apple", "src_ytmusic", "src_browser"]) $(k).checked = !!s[k];
+    for (const k of ["title_card", "gap_dots", "hide_fullscreen", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "cover_card", "show_prev", "progress_bar"]) $(k).checked = !!s[k];
+    $("cover_card-row").classList.toggle("off", !s.title_card);
+    $("theme_blur-row").classList.toggle("off", s.theme === "none" && s.panel === "none");
+    $("so_neon_sign").checked = !!o.neon_sign;
+    $("neon-sign-row").classList.toggle("off", o.glow === 0);
+    const own = s.color_source === "palette";
+    $("themes-row").hidden = !own;
+    $("palette-row").hidden = !own || s.color_mode === "gokkusagi";
+    $("source-hint").textContent = s.color_source === "cover" ? "Colors are taken from the playing song's album cover. With no cover, your own colors are used."
+      : s.color_source === "auto" ? "Colors are picked from the wallpaper behind the text, so it stays readable." : "";
+    $("source-hint").hidden = own;
+    const cur = s.colors.join(",");
+    for (const b of themesEl.children) b.setAttribute("aria-pressed", String(own && b.dataset.cs === cur));
     $("outline-color-row").classList.toggle("off", o.outline === 0);
     for (const b of $("outline-seg").children) b.setAttribute("aria-pressed", String(b.value === String(o.outline_color)));
     $("so_shake").checked = !!o.shake;

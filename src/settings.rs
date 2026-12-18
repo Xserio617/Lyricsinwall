@@ -41,6 +41,24 @@ pub struct Settings {
     pub dist_order: String,
     /// Rainbow flow speed (0 = still).
     pub rainbow_speed: f32,
+    /// Where the colors come from: "palette" (your own) | "cover" (the album cover, when there
+    /// is one) | "auto" (picked to stand out from the wallpaper behind the text).
+    pub color_source: String,
+    /// Panel behind the text: "none" | "glass" (clear liquid glass) | "frost" (frosted glass)
+    /// | "smoke" (dark smoked glass).
+    pub theme: String,
+    /// How much the glass blurs what is behind it (0–1).
+    pub theme_blur: f32,
+    /// Glass panel behind the text: none, glass, frost, smoke. Fixed to the text area.
+    pub panel: String,
+    /// Bend the current line along an arc: −1 (ends up) … 0 (straight) … 1 (ends down).
+    pub curve: f32,
+    /// Show the previous line above the current one.
+    pub show_prev: bool,
+    /// Thin line under the lyrics showing how far the song has got.
+    pub progress_bar: bool,
+    /// Album cover on the title card.
+    pub cover_card: bool,
     /// Opacity of the current line (0–1).
     pub main_alpha: f32,
     /// Show the next line.
@@ -115,6 +133,8 @@ pub struct StyleOpts {
     pub glitch: f32,
     /// Soft dark backdrop behind the text for readability (0 = off).
     pub backdrop: f32,
+    /// Neon sign: letters flicker on one by one, and now and then one buzzes (needs glow).
+    pub neon_sign: bool,
     /// Strength of the reaction to sound (0 = off).
     pub react: f32,
     /// All lyrics shake on beats.
@@ -131,7 +151,7 @@ pub struct StyleOpts {
 
 impl Default for StyleOpts {
     fn default() -> Self {
-        Self { glow: 0.0, glow_size: 0.5, scatter: false, copies: 0, copy_styles: false, outline: 0.0, outline_color: 0, glitch: 0.0, backdrop: 0.0, react: 0.0, shake: false, shake_wall: false, shake_icons: false, desk_thresh: 0.5, desk_power: 0.5 }
+        Self { glow: 0.0, glow_size: 0.5, scatter: false, copies: 0, copy_styles: false, outline: 0.0, outline_color: 0, neon_sign: false, glitch: 0.0, backdrop: 0.0, react: 0.0, shake: false, shake_wall: false, shake_icons: false, desk_thresh: 0.5, desk_power: 0.5 }
     }
 }
 
@@ -154,6 +174,14 @@ impl Default for Settings {
             dist_unit: "kelime".into(),
             dist_order: "sirali".into(),
             rainbow_speed: 0.3,
+            color_source: "palette".into(),
+            theme: "none".into(),
+            theme_blur: 0.5,
+            panel: "none".into(),
+            curve: 0.0,
+            show_prev: false,
+            progress_bar: false,
+            cover_card: true,
             main_alpha: 0.9,
             show_next: true,
             next_alpha: 0.42,
@@ -248,6 +276,11 @@ impl Settings {
             }
         };
         pick(&mut self.color_mode, &["duz", "gecis", "dagilim", "gokkusagi"]);
+        pick(&mut self.color_source, &["palette", "cover", "auto"]);
+        pick(&mut self.theme, &["none", "glass", "frost", "smoke"]);
+        pick(&mut self.panel, &["none", "glass", "frost", "smoke"]);
+        self.theme_blur = self.theme_blur.clamp(0.0, 1.0);
+        self.curve = self.curve.clamp(-1.0, 1.0);
         pick(&mut self.paused, &["kalsin", "solsun", "gizlensin"]);
         pick(&mut self.font_mode, &["tek", "secili", "rastgele"]);
         pick(&mut self.font_unit, &["satir", "kelime"]);

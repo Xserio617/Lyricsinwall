@@ -43,6 +43,8 @@ pub struct Shaker {
     cur_icons: (i32, i32),
     /// Real icons hidden: the icons inside the live wallpaper image shake in their place.
     icons_hidden: bool,
+    /// When the real icons were last shown again.
+    icons_shown: Option<std::time::Instant>,
     wall: WallLayer,
 }
 
@@ -83,7 +85,7 @@ struct WallLayer {
 
 impl Shaker {
     pub fn new() -> Self {
-        let mut s = Shaker { icons: HWND::default(), cur_icons: (0, 0), icons_hidden: false, wall: WallLayer::default() };
+        let mut s = Shaker { icons: HWND::default(), cur_icons: (0, 0), icons_hidden: false, icons_shown: None, wall: WallLayer::default() };
         s.icons = icon_window();
         // If the previous run quit mid-shake, the icons may have been left hidden.
         if !s.icons.is_invalid() && unsafe { !IsWindowVisible(s.icons).as_bool() } {
@@ -111,6 +113,13 @@ impl Shaker {
         if wall == (0, 0) && self.icons_hidden {
             self.show_icons(true);
         }
+        // A live wallpaper image is taken with the icons in it, and the real icons are hidden for
+        // the shake. Showing them again happens asynchronously in Explorer: if the next shake took
+        // its image before they were back on screen, the image would have no icons and the icons
+        // would vanish. So a new shake waits until the icons are really back.
+        if wall != (0, 0) && self.wall.bmp == 0 && self.wall.pending.is_none() && !self.icons_ready() && self.wall.is_live() {
+            return;
+        }
         self.wall.shake(wall);
         // The live wallpaper image contains the icons too. When the real icons move separately the
         // two layers do not update in step and the icons show twice. So for the length of the
@@ -132,6 +141,17 @@ impl Shaker {
         }
     }
 
+    /// The real icons are on screen, in place, and have been for a moment.
+    fn icons_ready(&self) -> bool {
+        if self.icons.is_invalid() {
+            return true;
+        }
+        !self.icons_hidden
+            && self.cur_icons == (0, 0)
+            && unsafe { IsWindowVisible(self.icons).as_bool() }
+            && self.icons_shown.is_none_or(|t| t.elapsed().as_millis() >= 250)
+    }
+
     fn show_icons(&mut self, show: bool) {
         if !self.icons.is_invalid() {
             if self.cur_icons != (0, 0) {
@@ -143,6 +163,9 @@ impl Shaker {
             }
         }
         self.icons_hidden = !show;
+        if show {
+            self.icons_shown = Some(std::time::Instant::now());
+        }
     }
 
     pub fn active(&self) -> bool {
@@ -174,6 +197,12 @@ impl Drop for Shaker {
 }
 
 impl WallLayer {
+    /// The wallpaper is a live wallpaper app.
+    fn is_live(&self) -> bool {
+        let parent = wallpaper_layer();
+        !parent.is_invalid() && !live_wallpaper_in(parent).is_invalid()
+    }
+
     fn shake(&mut self, off: (i32, i32)) {
         if off == (0, 0) {
             if self.bmp != 0 || self.pending.is_some() {
@@ -513,6 +542,131 @@ fn capture(src: HWND, (w, h): (i32, i32), live: bool, origin: POINT) -> isize {
         let _ = DeleteDC(a);
         ReleaseDC(None, screen);
         out
+    }
+}
+
+/// A small copy of what the wallpaper looks like (for glass panels and automatic colors).
+pub struct WallSample {
+    /// Screen position of the top-left pixel and the size of the covered area (screen pixels).
+    pub x: i32,
+    pub y: i32,
+    pub sw: i32,
+    pub sh: i32,
+    /// Size of the copy; one pixel covers `sw / w` screen pixels.
+    pub w: i32,
+    pub h: i32,
+    /// BGRX, top-down.
+    pub px: Vec<u8>,
+}
+
+/// One pixel of the copy stands for this many screen pixels on each axis.
+const SAMPLE_STEP: i32 = 4;
+
+/// Takes a small copy of the wallpaper layer (with a live wallpaper, its current frame;
+/// with a picture, the picture). Blocks for ~50 ms: call it on a separate thread.
+pub fn sample_wallpaper() -> Option<WallSample> {
+    let parent = wallpaper_layer();
+    if parent.is_invalid() {
+        return None;
+    }
+    let mut r = RECT::default();
+    let mut origin = POINT::default();
+    unsafe {
+        let _ = GetClientRect(parent, &mut r);
+        let _ = ClientToScreen(parent, &mut origin);
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let live = !live_wallpaper_in(parent).is_invalid();
+    let (tw, th) = ((w / SAMPLE_STEP).max(1), (h / SAMPLE_STEP).max(1));
+    unsafe {
+        let screen = GetDC(None);
+        let a = CreateCompatibleDC(Some(screen));
+        let ba = CreateCompatibleBitmap(screen, w, h);
+        let old_a = SelectObject(a, ba.into());
+        let ok = if live {
+            PrintWindow(parent, a, PW_RENDERFULLCONTENT).as_bool()
+        } else {
+            draw_static_wallpaper(a, (w, h), origin).is_ok()
+        };
+        let mut out = None;
+        if ok {
+            let b = CreateCompatibleDC(Some(screen));
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: tw,
+                    biHeight: -th,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            if let Ok(dib) = CreateDIBSection(Some(b), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                let old_b = SelectObject(b, dib.into());
+                SetStretchBltMode(b, HALFTONE);
+                let _ = SetBrushOrgEx(b, 0, 0, None);
+                let _ = StretchBlt(b, 0, 0, tw, th, Some(a), 0, 0, w, h, SRCCOPY);
+                let _ = GdiFlush();
+                let px = std::slice::from_raw_parts(bits as *const u8, (tw * th * 4) as usize).to_vec();
+                SelectObject(b, old_b);
+                let _ = DeleteObject(dib.into());
+                out = Some(WallSample { x: origin.x, y: origin.y, sw: w, sh: h, w: tw, h: th, px });
+            }
+            let _ = DeleteDC(b);
+        }
+        SelectObject(a, old_a);
+        let _ = DeleteObject(ba.into());
+        let _ = DeleteDC(a);
+        ReleaseDC(None, screen);
+        out
+    }
+}
+
+/// Keeps a wallpaper copy fresh while something needs it: a picture is taken again now and
+/// then (and when the wallpaper changes), a live wallpaper more often. Taken on a separate
+/// thread, since the capture needs this thread to keep handling messages.
+#[derive(Default)]
+pub struct WallSampler {
+    slot: Arc<Mutex<Option<Arc<WallSample>>>>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    taken: Option<std::time::Instant>,
+    live: bool,
+}
+
+impl WallSampler {
+    /// The latest copy; starts a new capture when it is due. `want = false` frees it.
+    pub fn poll(&mut self, want: bool, can_capture: bool) -> Option<Arc<WallSample>> {
+        use std::sync::atomic::Ordering;
+        if !want {
+            self.slot.lock().unwrap().take();
+            self.taken = None;
+            return None;
+        }
+        let every = if self.live { 3.0 } else { 30.0 };
+        let due = self.taken.is_none_or(|t| t.elapsed().as_secs_f32() > every);
+        if due && can_capture && !self.busy.swap(true, Ordering::AcqRel) {
+            self.taken = Some(std::time::Instant::now());
+            self.live = !live_wallpaper_in(wallpaper_layer()).is_invalid();
+            let (slot, busy) = (self.slot.clone(), self.busy.clone());
+            std::thread::spawn(move || {
+                if let Some(s) = sample_wallpaper() {
+                    *slot.lock().unwrap() = Some(Arc::new(s));
+                }
+                busy.store(false, Ordering::Release);
+            });
+        }
+        self.slot.lock().unwrap().clone()
+    }
+
+    /// Wallpaper or screens changed: take a new copy on the next poll.
+    pub fn invalidate(&mut self) {
+        self.taken = None;
     }
 }
 

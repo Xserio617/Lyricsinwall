@@ -172,6 +172,8 @@ pub fn run() -> windows::core::Result<()> {
             .with_devtools(cfg!(debug_assertions))
             .with_ipc_handler(move |req| {
                 if let Some(main) = find(crate::OVERLAY_CLASS) {
+                    // The position editor comes forward from the other process.
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
                     send_copydata(main, hwnd, COPY_UPDATE, req.body());
                 }
             })

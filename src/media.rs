@@ -12,6 +12,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+use windows::core::Interface;
 
 use crate::lyrics::{self, Lyrics};
 
@@ -73,7 +74,25 @@ pub struct Shared {
     /// Song position at `sampled_at` (ms).
     pub position_ms: i64,
     pub sampled_at: Instant,
+    /// Album cover of the song, if the player gives one.
+    pub cover: Option<Arc<Cover>>,
+    /// Length of the song (ms), if known.
+    pub duration_ms: Option<i64>,
 }
+
+/// Album cover: a small square image and the colors taken from it.
+pub struct Cover {
+    /// Side of the square image (pixels).
+    pub size: u32,
+    /// Premultiplied BGRA, `size * size` pixels.
+    pub px: Vec<u8>,
+    /// Up to 4 colors (r, g, b in 0–1), the most prominent first; lifted so they read as text.
+    pub palette: Vec<[f32; 3]>,
+    pub hash: u64,
+}
+
+/// Side of the stored cover image.
+const COVER_SIZE: u32 = 160;
 
 impl Shared {
     pub fn new() -> Self {
@@ -85,7 +104,15 @@ impl Shared {
             playing: false,
             position_ms: 0,
             sampled_at: Instant::now(),
+            cover: None,
+            duration_ms: None,
         }
+    }
+
+    /// How far the song has got (0–1), if its length is known.
+    pub fn progress(&self) -> Option<f32> {
+        let d = self.duration_ms.filter(|&d| d > 0)?;
+        Some((self.now_ms() as f32 / d as f32).clamp(0.0, 1.0))
     }
 
     /// Current estimated position (ms).
@@ -106,6 +133,10 @@ pub fn spawn(shared: Arc<Mutex<Shared>>) {
         let mut manager: Option<Manager> = None;
         let mut current: Option<Track> = None;
         let mut current_app = String::new();
+        // Polls since the song changed, and the hash of the previous song's cover: right after a
+        // change some players still give the old cover for a moment.
+        let mut polls = 0u32;
+        let mut prev_cover = 0u64;
 
         loop {
             if manager.is_none() {
@@ -122,6 +153,7 @@ pub fn spawn(shared: Arc<Mutex<Shared>>) {
                         st.playing = info.playing;
                         st.position_ms = info.position_ms;
                         st.sampled_at = Instant::now();
+                        st.duration_ms = info.duration_ms;
                         if changed {
                             st.track = Some(info.track.clone());
                             st.track_since = Instant::now();
@@ -130,6 +162,22 @@ pub fn spawn(shared: Arc<Mutex<Shared>>) {
                     }
                     if let Some((s, _)) = &session {
                         current_app = s.SourceAppUserModelId().map(|h| h.to_string_lossy()).unwrap_or_default();
+                        if changed {
+                            polls = 0;
+                            prev_cover = shared.lock().unwrap().cover.as_ref().map_or(0, |c| c.hash);
+                            shared.lock().unwrap().cover = None;
+                        }
+                        // Look a few times in the first seconds; the player may update it late.
+                        if matches!(polls, 0 | 3 | 8 | 20) {
+                            if let Some(c) = read_cover(s) {
+                                let mut st = shared.lock().unwrap();
+                                let fresh = c.hash != prev_cover || polls >= 8;
+                                if fresh && st.cover.as_ref().is_none_or(|o| o.hash != c.hash) {
+                                    st.cover = Some(Arc::new(c));
+                                }
+                            }
+                        }
+                        polls = polls.saturating_add(1);
                     }
                     if changed {
                         current = Some(info.track.clone());
@@ -148,6 +196,7 @@ pub fn spawn(shared: Arc<Mutex<Shared>>) {
                     if current.take().is_some() {
                         let mut st = shared.lock().unwrap();
                         st.track = None;
+                        st.cover = None;
                         st.lyrics = Lyrics::NotFound;
                         st.playing = false;
                     }
@@ -180,6 +229,129 @@ fn pick_session(m: &Manager, allowed: [bool; 4], current_app: &str) -> Option<(S
     // Playing > current > priority.
     all.sort_by_key(|(_, src, playing, cur)| (!playing, !cur, *src));
     all.into_iter().next().map(|(s, src, ..)| (s, src))
+}
+
+/// Reads the session's cover image: cropped to a square, scaled down, with its colors.
+fn read_cover(s: &Session) -> Option<Cover> {
+    use windows::Graphics::Imaging::*;
+    use windows::Storage::Streams::IRandomAccessStream;
+    let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    let stream: IRandomAccessStream = stream.cast().ok()?;
+    let dec = BitmapDecoder::CreateAsync(&stream).ok()?.join().ok()?;
+    let (w, h) = (dec.PixelWidth().ok()?, dec.PixelHeight().ok()?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    // Scale so the short side fits, then cut the middle square (video thumbnails are wide).
+    let n = COVER_SIZE;
+    let k = n as f32 / w.min(h) as f32;
+    let (sw, sh) = (((w as f32 * k).round() as u32).max(n), ((h as f32 * k).round() as u32).max(n));
+    let t = BitmapTransform::new().ok()?;
+    t.SetScaledWidth(sw).ok()?;
+    t.SetScaledHeight(sh).ok()?;
+    t.SetInterpolationMode(BitmapInterpolationMode::Fant).ok()?;
+    t.SetBounds(BitmapBounds { X: (sw - n) / 2, Y: (sh - n) / 2, Width: n, Height: n }).ok()?;
+    let data = dec
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Bgra8,
+            BitmapAlphaMode::Premultiplied,
+            &t,
+            ExifOrientationMode::RespectExifOrientation,
+            ColorManagementMode::DoNotColorManage,
+        )
+        .ok()?
+        .join()
+        .ok()?;
+    let px = data.DetachPixelData().ok()?.to_vec();
+    if px.len() != (n * n * 4) as usize {
+        return None;
+    }
+    let hash = px.iter().step_by(7).fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    let palette = cover_palette(&px);
+    Some(Cover { size: n, px, palette, hash })
+}
+
+/// The cover's prominent colors: a color histogram weighted toward vivid colors, the
+/// strongest ones that differ clearly from each other, then lifted so they read as text.
+pub fn cover_palette(px: &[u8]) -> Vec<[f32; 3]> {
+    // 4 bits per channel: 4096 bins of (count, sum r, sum g, sum b).
+    let mut bins = vec![(0u32, 0u32, 0u32, 0u32); 4096];
+    for p in px.chunks_exact(4).step_by(2) {
+        if p[3] < 128 {
+            continue;
+        }
+        let (b, g, r) = (p[0] as u32, p[1] as u32, p[2] as u32);
+        let e = &mut bins[((r >> 4) << 8 | (g >> 4) << 4 | (b >> 4)) as usize];
+        e.0 += 1;
+        e.1 += r;
+        e.2 += g;
+        e.3 += b;
+    }
+    let mut cands: Vec<([f32; 3], f32)> = bins
+        .iter()
+        .filter(|e| e.0 > 0)
+        .map(|e| {
+            let c = [e.1 as f32 / e.0 as f32 / 255.0, e.2 as f32 / e.0 as f32 / 255.0, e.3 as f32 / e.0 as f32 / 255.0];
+            let (_, s, v) = to_hsv(c);
+            // Vivid colors count more; near-black counts little.
+            let score = e.0 as f32 * (0.3 + 1.7 * s * s) * (0.25 + v.min(0.6));
+            (c, score)
+        })
+        .collect();
+    cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut out: Vec<[f32; 3]> = Vec::new();
+    for (c, _) in cands {
+        let far = out.iter().all(|o| {
+            let d: f32 = (0..3).map(|i| (o[i] - c[i]).powi(2)).sum();
+            d.sqrt() > 0.28
+        });
+        if far {
+            out.push(c);
+            if out.len() == 4 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push([1.0; 3]);
+    }
+    // Lift for readability: bright enough, not garish.
+    for c in &mut out {
+        let (h, s, v) = to_hsv(*c);
+        *c = from_hsv(h, s.min(0.8), v.max(0.72));
+    }
+    out
+}
+
+fn to_hsv([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let d = mx - mn;
+    let h = if d <= 1e-6 {
+        0.0
+    } else if mx == r {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if mx == g {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    (h, if mx > 0.0 { d / mx } else { 0.0 }, mx)
+}
+
+fn from_hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let f = h - h.floor();
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+    match h.floor() as i32 {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        _ => [v, p, q],
+    }
 }
 
 /// Cleans up YouTube titles from the browser:
@@ -302,6 +474,20 @@ fn filetime_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cover_colors() {
+        // Half red, a quarter blue, a quarter almost black: red first, then blue, both readable.
+        let mut px = Vec::new();
+        for i in 0..400 {
+            let c: [u8; 4] = if i < 200 { [20, 20, 220, 255] } else if i < 300 { [200, 60, 10, 255] } else { [5, 5, 5, 255] };
+            px.extend_from_slice(&c);
+        }
+        let p = cover_palette(&px);
+        assert!(p[0][0] > 0.7 && p[0][2] < 0.3, "{p:?}");
+        assert!(p[1][2] > 0.7, "{p:?}");
+        assert!(p.iter().all(|c| c.iter().cloned().fold(0.0, f32::max) >= 0.7), "{p:?}");
+    }
 
     #[test]
     fn classifies_sources() {

@@ -6,7 +6,7 @@ A small Windows tool written in Rust that writes the **synced lyrics** of the so
 - It sits at desktop level, **behind** open windows, so it never gets in the way.
 - Mouse clicks pass straight through the text.
 - Lines fade out and in smoothly as they change.
-- It is controlled only from the **hidden icons** (system tray): right click → Settings / Presets / Hide / Start with Windows / Quit. Double click opens the settings.
+- It is controlled only from the **hidden icons** (system tray): right click → Settings / Edit position / Presets / Hide / Start with Windows / Quit. Double click opens the settings.
 - No Spotify account, API key or login needed.
 - A title card for a few seconds when the song changes; dots counting down during long instrumental breaks.
 - When paused the text fades (or stays / hides); it hides while a fullscreen game or video is in front.
@@ -47,7 +47,35 @@ The "Motion" setting sets how strong jitter, waves, tilt and similar motion are.
 | Spread | A palette color for each word or letter, in order or at random |
 | Rainbow | A rainbow across the text; it can flow continuously |
 
-The palette holds up to 6 colors; each is edited with the color picker in the settings window (color field, hue bar, hex code).
+The palette holds up to 6 colors; each is edited with the color picker in the settings window (color field, hue bar, hex code). **Color themes** set a ready two-color palette in one click.
+
+**Colors from:**
+
+- **My colors:** the palette above.
+- **Album cover:** up to four bright, distinct colors are picked from the playing song's cover (with no cover, your own palette is used). The color modes still apply.
+- **Auto:** colors are picked from the wallpaper right behind the text, light text on dark backgrounds and dark text on light ones, tinted with the wallpaper's hue.
+
+### Glass
+
+**Text texture** turns the letters themselves into glass: inside each letter the wallpaper behind shows through, bent toward the edges like a lens, with light caught on the edges facing up-left and a softer reflection on the others. The text's shadow and glow stay.
+
+**Panel behind** puts a glass panel behind the text. It is fixed to the text area (the box the position editor shows), so it keeps its size from line to line and only fades in and out with the lyrics.
+
+| Look | Behavior |
+|---|---|
+| Liquid glass | Clear glass: the wallpaper a little more saturated, bent near the edges, with a bright rim |
+| Frost | Milky, frosted glass |
+| Smoke | Dark tinted glass |
+
+The **Blur** slider sets how soft the wallpaper behind the glass gets. Glass needs a copy of the wallpaper; it is taken only while glass or Auto colors are on (every few seconds for live wallpapers, rarely for still ones) and dropped when they are off.
+
+### Layout
+
+- **Arc:** the line bends into a smile or a frown, each letter turned along the curve.
+- **Previous line:** the line just sung stays above the current one, small and dim.
+- **Song progress:** a thin line under the lyrics showing how far the song has got.
+- **Cover on title card:** the album cover above the song title when the song changes.
+- **Place it on the desktop:** from the tray menu (Edit position…) or the settings page. The screen dims and a frame shows the text box: drag it to move, drag its side handles to change the width; it snaps to the screen's center. Enter or a double click saves, Esc puts it back. Sample text shows when nothing is playing.
 
 ### Style options
 
@@ -55,6 +83,7 @@ Options that apply to the selected style only; each style remembers its own valu
 
 - **Neon glow:** a soft glow in the text's own colors (gradient, spread and rainbow included); the stronger it gets, the more the inside of the text shifts toward white.
 - **Spread:** how far the glow reaches.
+- **Neon sign flicker:** with the glow on, letters flicker on one by one when a line arrives, like neon tubes warming up, and now and then a letter buzzes.
 - **Scattered layout:** lines sit at a random spot on the screen, slightly tilted. The spot comes from the line's text, so a line never moves while it is visible.
   - **Copies:** the current line also appears elsewhere on the screen (up to 6). Each copy sits at a random spot at a clearly different angle. Copies are placed with gaps between them, taking their tilted boxes into account, so they never touch each other or the previous/next line; if there is no room, fewer copies appear. Copies are not drawn from scratch: they are stamped, rotated, from the painted main line.
     - **Mixed styles:** each copy comes in a style different from the main one and from the others (one trembles, one waves, one is typed…). Copies are then drawn one by one, so this costs more.

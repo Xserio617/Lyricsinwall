@@ -28,9 +28,11 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::paint::{self, Composer, Look};
+use crate::desktop::WallSample;
+use crate::media::Cover;
+use crate::paint::{self, Composer, Look, Panel, WallBlur};
 use crate::settings::Settings;
-use crate::styles::{split_units, Align, Block, Measure, Role, Split};
+use crate::styles::{split_units, Align, Block, Fx, Measure, Role, Shape, ShapeKind, Split};
 
 /// Position of a unit (letter/word) within the text box, and its own layout.
 #[derive(Clone)]
@@ -203,8 +205,25 @@ pub struct Overlay {
     last_sig: u64,
     look: Look,
     composer: Composer,
+    /// Where the colors come from ("palette" | "cover" | "auto"), and the album cover.
+    color_src: String,
+    cover: Option<Arc<Cover>>,
+    /// Automatic colors: whether the text is dark at the moment (kept near the middle).
+    auto_dark: bool,
+    /// Wallpaper copy, and its blurred version for glass and automatic colors.
+    wall: Option<Arc<WallSample>>,
+    wall_blur: Option<WallBlur>,
+    /// Text coverage of the region being painted, kept for glass letters.
+    mask: Vec<u8>,
+    /// The glass panel as drawn (fixed to the text area; only its opacity eases), and
+    /// whether it is still fading.
+    panel: Option<Panel>,
+    panel_moving: bool,
+    /// Text area from the settings: (anchor_x, anchor_y, width, next line, previous line).
+    text_area: (f32, f32, f32, bool, bool),
     /// Continuous clock (s), for the rainbow flow.
     time: f32,
+    last_time: f32,
     /// Candidates for random fonts; if empty, the single font from the settings everywhere.
     fonts: Vec<HSTRING>,
     /// Whether the font changes per word (otherwise per line).
@@ -348,7 +367,17 @@ impl Overlay {
                 last_sig: 0,
                 look: Look::from(s),
                 composer: Composer::default(),
+                color_src: s.color_source.clone(),
+                cover: None,
+                auto_dark: false,
+                wall: None,
+                wall_blur: None,
+                mask: Vec::new(),
+                panel: None,
+                panel_moving: false,
+                text_area: (s.anchor_x, s.anchor_y, s.width, s.show_next, s.show_prev),
                 time: 0.0,
+                last_time: 0.0,
                 fonts,
                 font_per_word: s.font_unit == "kelime",
                 scale,
@@ -417,21 +446,107 @@ impl Overlay {
 
     /// Changes the color and effect settings (without rebuilding).
     pub fn set_look(&mut self, s: &Settings) {
+        let blur = self.look.blur_radius();
         self.look = Look::from(s);
+        if self.look.blur_radius() != blur {
+            self.wall_blur = None;
+        }
+        self.text_area = (s.anchor_x, s.anchor_y, s.width, s.show_next, s.show_prev);
+        self.color_src = s.color_source.clone();
+        self.apply_palette();
         self.last_sig = 0;
+    }
+
+    /// Album cover of the playing song (its colors are used when the color source is "cover").
+    pub fn set_cover(&mut self, cover: Option<Arc<Cover>>) {
+        let same = match (&cover, &self.cover) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.cover = cover;
+            self.apply_palette();
+            self.last_sig = 0;
+        }
+    }
+
+    /// Whether glass or automatic colors need a copy of the wallpaper.
+    pub fn wants_wall(&self) -> bool {
+        self.look.theme.is_some() || self.look.panel.is_some() || self.color_src == "auto"
+    }
+
+    /// New wallpaper copy (or none).
+    pub fn set_wall(&mut self, wall: Option<Arc<WallSample>>) {
+        let same = match (&wall, &self.wall) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.wall = wall;
+            self.wall_blur = None;
+            self.last_sig = 0;
+        }
+    }
+
+    fn apply_palette(&mut self) {
+        if self.color_src == "cover" {
+            if let Some(c) = &self.cover {
+                self.look.palette = c.palette.clone();
+            }
+        }
+    }
+
+    /// The blurred wallpaper copy (made when first needed).
+    fn blur(&mut self) -> Option<&WallBlur> {
+        let r = self.look.blur_radius().unwrap_or(2);
+        if self.wall_blur.as_ref().is_none_or(|b| b.radius != r) {
+            self.wall_blur = self.wall.as_ref().map(|w| WallBlur::new(w, r));
+        }
+        self.wall_blur.as_ref()
+    }
+
+    /// Automatic colors from what lies behind the box (x0, y0, x1, y1), screen pixels.
+    fn auto_colors(&mut self, area: (f32, f32, f32, f32)) {
+        if self.color_src != "auto" {
+            return;
+        }
+        let theme = self.look.panel;
+        let Some(b) = self.blur() else { return };
+        let mut bg = b.mean(area);
+        if let Some(t) = theme {
+            for i in 0..3 {
+                bg[i] = bg[i] * (1.0 - t.tint_a) + t.tint[i] * t.tint_a;
+            }
+        }
+        let (pal, dark) = paint::auto_palette(bg, self.auto_dark);
+        self.auto_dark = dark;
+        self.look.palette = pal;
+    }
+
+    /// How far the arc moves the ends of a line of width `lw` (pixels).
+    fn arc_grow(&self, b: &Block, lw: f32) -> f32 {
+        if b.role == Role::Main { self.look.curve.abs() * 0.13 * lw } else { 0.0 }
+    }
+
+    /// How far above its box a bent line reaches (pixels).
+    fn arc_rise(&self, b: &Block, lw: f32) -> f32 {
+        if b.role == Role::Main { self.look.curve.abs() * 0.125 * lw } else { 0.0 }
     }
 
     /// Whether the color changes by itself (needs continuous drawing).
     pub fn animates(&self) -> bool {
-        self.look.animates()
+        self.look.animates() || self.panel_moving
     }
 
     /// Draws the blocks. Does nothing if the image matches the previous frame.
     /// `time`: continuous clock (s), for the rainbow flow.
-    pub fn draw(&mut self, blocks: &[Block], time: f32) -> Result<()> {
+    pub fn draw(&mut self, blocks: &[Block], shapes: &[Shape], time: f32) -> Result<()> {
+        self.last_time = self.time;
         self.time = time;
-        let mut sig = signature(blocks);
-        if self.look.animates() {
+        let mut sig = signature(blocks) ^ shape_signature(shapes);
+        if self.look.animates() || self.panel_moving {
             sig ^= ((time * 30.0) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
         if sig == self.last_sig {
@@ -443,7 +558,7 @@ impl Overlay {
         }
         self.hide_pieces(0);
         self.main_blank = false;
-        let (bx, by, bw, bh) = self.render(blocks)?;
+        let (bx, by, bw, bh) = self.render(blocks, shapes)?;
 
         // Push to the desktop.
         let blend = BLENDFUNCTION {
@@ -555,7 +670,7 @@ impl Overlay {
             };
             let (lw, lh) = (l.w, l.h);
             let (x0, y0) = (b.x + l.left + b.fx.dx, b.y + l.top + b.fx.dy);
-            let grow = (b.fx.scale - 1.0).max(0.0) * lw.max(lh) * 0.5 + (b.fx.rot.to_radians().sin().abs()) * lw * 0.5;
+            let grow = (b.fx.scale - 1.0).max(0.0) * lw.max(lh) * 0.5 + (b.fx.rot.to_radians().sin().abs()) * lw * 0.5 + self.arc_grow(b, lw);
             if b.fx.alpha > 0.003 {
                 let t = (x0, y0, x0 + lw, y0 + lh);
                 tb = Some(match tb {
@@ -563,8 +678,10 @@ impl Overlay {
                     Some(a) => (a.0.min(t.0), a.1.min(t.1), a.2.max(t.2), a.3.max(t.3)),
                 });
             }
-            regions.push(Some((x0 - pad - grow, y0 - pad - grow, x0 + lw + pad + grow, y0 + lh + pad + grow)));
+            let r = (x0 - pad - grow, y0 - pad - grow, x0 + lw + pad + grow, y0 + lh + pad + grow);
+            regions.push(Some(r));
         }
+        self.blur();
         let tb = tb.unwrap_or_default();
         // Painted main blocks (block index, screen region, rotation center, pixels): copies are
         // stamped from these, rotated, instead of being drawn and painted from scratch.
@@ -594,11 +711,16 @@ impl Overlay {
             let (w, h) = (((r.2.ceil() as i32) - x0).clamp(1, 8192), ((r.3.ceil() as i32) - y0).clamp(1, 8192));
             self.ensure_canvas(w, h)?;
             self.clear_canvas(w, h);
+            self.auto_colors(r);
             self.draw_block(b, -(x0 as f32), -(y0 as f32));
             let local = (tb.0 - x0 as f32, tb.1 - y0 as f32, (tb.2 - tb.0).max(1.0), (tb.3 - tb.1).max(1.0));
             unsafe {
                 let mut rows: Vec<&mut [u8]> = (0..h).map(|y| std::slice::from_raw_parts_mut(self.canvas.row(y), w as usize * 4)).collect();
+                self.keep_mask(&rows, w as usize);
                 self.composer.compose(&self.look, &mut rows, w as usize, local, self.time, font_px);
+                if let Some(t) = self.look.theme {
+                    self.composer.glass_text(&t, &mut rows, &self.mask, w as usize, (x0 as f32, y0 as f32), self.wall_blur.as_ref(), font_px);
+                }
                 if b.role == Role::Main && blocks[j + 1..].iter().any(|o| is_copy(b, o)) {
                     if let Some((reg, px)) = crop_layer(&rows, w as usize, (x0, y0)) {
                         layers.push((j, reg, center, px));
@@ -626,7 +748,8 @@ impl Overlay {
     }
 
     /// For development: draws the frame and returns (x, y, width, height, premultiplied BGRA pixels).
-    pub fn snapshot(&mut self, blocks: &[Block], time: f32) -> Result<(i32, i32, i32, i32, Vec<u8>)> {
+    pub fn snapshot(&mut self, blocks: &[Block], shapes: &[Shape], time: f32) -> Result<(i32, i32, i32, i32, Vec<u8>)> {
+        self.last_time = self.time;
         self.time = time;
         if self.look.layered {
             // Merge the pieces into one image (premultiplied "over").
@@ -665,7 +788,7 @@ impl Overlay {
             }
             return Ok((x0, y0, bw, bh, out));
         }
-        let (bx, by, bw, bh) = self.render(blocks)?;
+        let (bx, by, bw, bh) = self.render(blocks, shapes)?;
         let mut px = Vec::with_capacity((bw * bh * 4) as usize);
         unsafe {
             for row in 0..bh {
@@ -676,7 +799,7 @@ impl Overlay {
     }
 
     /// Draws the blocks onto the canvas; returns the region used (screen coordinates).
-    fn render(&mut self, blocks: &[Block]) -> Result<(i32, i32, i32, i32)> {
+    fn render(&mut self, blocks: &[Block], shapes: &[Shape]) -> Result<(i32, i32, i32, i32)> {
         // 1) Bounding box (screen pixels).
         let font_px = self.fmt_px(Role::Main);
         let pad = 0.6 * font_px + 4.0 * self.scale + self.look.glow_reach(font_px);
@@ -694,12 +817,13 @@ impl Overlay {
             };
             let (lw, lh) = (l.w, l.h);
             let (x0, y0) = (b.x + l.left + b.fx.dx, b.y + l.top + b.fx.dy);
-            // Leave margins for scale and rotation.
+            // Leave margins for scale, rotation and the arc.
             let grow = (b.fx.scale - 1.0).max(0.0) * lw.max(lh) * 0.5
-                + (b.fx.rot.to_radians().sin().abs()) * lw * 0.5;
+                + (b.fx.rot.to_radians().sin().abs()) * lw * 0.5
+                + self.arc_grow(b, lw);
             let r = (x0 - pad - grow, y0 - pad - grow, x0 + lw + pad + grow, y0 + lh + pad + grow);
             if b.fx.alpha > 0.003 {
-                let t = (x0, y0, x0 + lw, y0 + lh);
+                let t = (x0, y0 - self.arc_rise(b, lw), x0 + lw, y0 + lh);
                 tb = Some(match tb {
                     None => t,
                     Some(a) => (a.0.min(t.0), a.1.min(t.1), a.2.max(t.2), a.3.max(t.3)),
@@ -712,6 +836,34 @@ impl Overlay {
                 Some(a) => (a.0.min(r.0), a.1.min(r.1), a.2.max(r.2), a.3.max(r.3)),
             });
         }
+        // Shapes: the progress line (it glows like the text) and the cover.
+        for sh in shapes.iter().filter(|s| s.alpha > 0.003) {
+            let m = match sh.kind {
+                ShapeKind::Bar(_) => self.look.glow_reach(font_px) + 4.0 * self.scale,
+                ShapeKind::Cover => 2.0,
+            };
+            let r = (sh.x - m, sh.y - m, sh.x + sh.w + m, sh.y + sh.h + m);
+            regions.push(r);
+            bb = Some(match bb {
+                None => r,
+                Some(a) => (a.0.min(r.0), a.1.min(r.1), a.2.max(r.2), a.3.max(r.3)),
+            });
+        }
+        // Glass panel: fixed to the text area (it does not follow each line's size).
+        let panel = self.update_panel(blocks);
+        if let Some(p) = panel {
+            let r = p.bounds();
+            regions.push(r);
+            bb = Some(match bb {
+                None => r,
+                Some(a) => (a.0.min(r.0), a.1.min(r.1), a.2.max(r.2), a.3.max(r.3)),
+            });
+        }
+        self.blur();
+        if let Some(t) = tb {
+            self.auto_colors(t);
+        }
+        let scale = self.scale;
         let (bx, by, bw, bh) = match bb {
             Some((x0, y0, x1, y1)) => (x0.floor() as i32, y0.floor() as i32, (x1 - x0).ceil() as i32, (y1 - y0).ceil() as i32),
             // Empty frame: 1x1 transparent.
@@ -736,6 +888,11 @@ impl Overlay {
         for b in blocks {
             self.draw_block(b, -(bx as f32), -(by as f32));
         }
+        for sh in shapes {
+            if let ShapeKind::Bar(p) = sh.kind {
+                self.draw_bar(sh, p, bx, by, bw, bh);
+            }
+        }
 
         // 4) Turn masks into color (color mode + neon glow).
         // Overlapping boxes are merged and each region is painted separately.
@@ -746,10 +903,146 @@ impl Overlay {
                 let mut rows: Vec<&mut [u8]> = (y0..y1)
                     .map(|r| std::slice::from_raw_parts_mut(self.canvas.row(r).add(x0 as usize * 4), rw * 4))
                     .collect();
+                self.keep_mask(&rows, rw);
                 self.composer.compose(&self.look, &mut rows, rw, local, self.time, font_px);
+                if let Some(t) = self.look.theme {
+                    self.composer.glass_text(&t, &mut rows, &self.mask, rw, ((bx + x0) as f32, (by + y0) as f32), self.wall_blur.as_ref(), font_px);
+                }
+                if let (Some(t), Some(p)) = (self.look.panel, panel) {
+                    paint::glass(&t, &mut rows, rw, ((bx + x0) as f32, (by + y0) as f32), &p, self.wall_blur.as_ref(), scale);
+                }
+            }
+        }
+        // 5) The cover goes on top, as it is.
+        for sh in shapes {
+            if sh.kind == ShapeKind::Cover {
+                self.draw_cover(sh, bx, by, bw, bh);
             }
         }
         Ok((bx, by, bw, bh))
+    }
+
+    /// Progress line into the text mask: a faint track and the part already played.
+    fn draw_bar(&mut self, sh: &Shape, p: f32, bx: i32, by: i32, bw: i32, bh: i32) {
+        let a = sh.alpha * self.look.alpha[0];
+        if a <= 0.003 {
+            return;
+        }
+        let (x0, y0) = (sh.x - bx as f32, sh.y - by as f32);
+        let r = sh.h / 2.0;
+        let fill_end = x0 + sh.w * p;
+        let ys = ((y0 - 1.0).floor().max(0.0) as i32, ((y0 + sh.h + 1.0).ceil() as i32).min(bh));
+        let xs = ((x0 - 1.0).floor().max(0.0) as i32, ((x0 + sh.w + 1.0).ceil() as i32).min(bw));
+        for y in ys.0..ys.1 {
+            let row = unsafe { std::slice::from_raw_parts_mut(self.canvas.row(y), bw as usize * 4) };
+            for x in xs.0..xs.1 {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                // Capsule: distance to the middle segment, minus the radius.
+                let cx = fx.clamp(x0 + r, x0 + sh.w - r);
+                let d = ((fx - cx).powi(2) + (fy - (y0 + r)).powi(2)).sqrt() - r;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let played = (fill_end - fx + 0.5).clamp(0.0, 1.0);
+                let v = cov * a * (0.25 + 0.75 * played);
+                let px = &mut row[x as usize * 4..x as usize * 4 + 4];
+                px[1] = px[1].max((v * 255.0).round() as u8);
+            }
+        }
+    }
+
+    /// The album cover with rounded corners, over what is drawn (premultiplied "over").
+    fn draw_cover(&mut self, sh: &Shape, bx: i32, by: i32, bw: i32, bh: i32) {
+        let Some(cover) = self.cover.clone() else { return };
+        let a = sh.alpha;
+        if a <= 0.003 {
+            return;
+        }
+        let n = cover.size as f32;
+        let (x0, y0) = (sh.x - bx as f32, sh.y - by as f32);
+        let r = sh.w * 0.12;
+        let ys = (y0.floor().max(0.0) as i32, ((y0 + sh.h).ceil() as i32).min(bh));
+        let xs = (x0.floor().max(0.0) as i32, ((x0 + sh.w).ceil() as i32).min(bw));
+        for y in ys.0..ys.1 {
+            let row = unsafe { std::slice::from_raw_parts_mut(self.canvas.row(y), bw as usize * 4) };
+            for x in xs.0..xs.1 {
+                let (fx, fy) = (x as f32 + 0.5 - x0, y as f32 + 0.5 - y0);
+                let (qx, qy) = ((fx - sh.w / 2.0).abs() - sh.w / 2.0 + r, (fy - sh.h / 2.0).abs() - sh.h / 2.0 + r);
+                let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+                let cov = (0.5 - d).clamp(0.0, 1.0) * a;
+                if cov <= 0.0 {
+                    continue;
+                }
+                // Bilinear from the cover image.
+                let u = (fx / sh.w * n - 0.5).clamp(0.0, n - 1.0);
+                let v = (fy / sh.h * n - 0.5).clamp(0.0, n - 1.0);
+                let (ux, vy) = (u as usize, v as usize);
+                let (ux1, vy1) = ((ux + 1).min(cover.size as usize - 1), (vy + 1).min(cover.size as usize - 1));
+                let (wu, wv) = (u - ux as f32, v - vy as f32);
+                let at = |xx: usize, yy: usize, c: usize| cover.px[(yy * cover.size as usize + xx) * 4 + c] as f32;
+                let px = &mut row[x as usize * 4..x as usize * 4 + 4];
+                let mut s = [0.0f32; 4];
+                for (c, sv) in s.iter_mut().enumerate() {
+                    let t = at(ux, vy, c) + (at(ux1, vy, c) - at(ux, vy, c)) * wu;
+                    let b = at(ux, vy1, c) + (at(ux1, vy1, c) - at(ux, vy1, c)) * wu;
+                    *sv = (t + (b - t) * wv) * cov;
+                }
+                let keep = 1.0 - s[3] / 255.0;
+                for c in 0..4 {
+                    px[c] = (s[c] + px[c] as f32 * keep).round().min(255.0) as u8;
+                }
+            }
+        }
+    }
+
+    /// The glass panel for this frame: the text area from the settings (as the position
+    /// editor shows it), so it keeps its size from line to line; it fades with the text.
+    fn update_panel(&mut self, blocks: &[Block]) -> Option<Panel> {
+        if self.look.panel.is_none() {
+            self.panel = None;
+            self.panel_moving = false;
+            return None;
+        }
+        let (ax, ay, aw, ah) = self.area;
+        let (anchor_x, anchor_y, width, next, prev) = self.text_area;
+        let w = aw * width;
+        let x = (ax + aw * anchor_x - w / 2.0).clamp(ax, ax + aw - w);
+        let cy = ay + ah * anchor_y;
+        let main_h = self.fmt_px(Role::Main) * 1.35;
+        let extra = self.fmt_px(Role::Next) * 1.35 + 6.0 * self.scale;
+        let top = cy - main_h / 2.0 - if prev { extra } else { 0.0 };
+        let bottom = cy + main_h / 2.0 + if next { extra } else { 0.0 };
+        let font_px = self.fmt_px(Role::Main);
+        // The panel is as wide as the area (Panel::around pads it), with room above and below.
+        let ix = font_px * 0.6;
+        let target_a = blocks.iter().filter(|b| b.role == Role::Main).map(|b| b.fx.alpha).fold(0.0, f32::max).min(1.0);
+        let dt = (self.time - self.last_time).clamp(0.0, 0.25);
+        let cur_a = self.panel.map_or(0.0, |p| p.alpha);
+        let k = if target_a > cur_a { 1.0 - (-dt * 8.0).exp() } else { 1.0 - (-dt * 1.5).exp() };
+        let mut a = cur_a + (target_a - cur_a) * k;
+        let moving = (a - target_a).abs() > 0.004;
+        if !moving {
+            a = target_a;
+        }
+        self.panel_moving = moving;
+        let p = Panel::around((x + ix, top, (w - 2.0 * ix).max(font_px), bottom - top), font_px, a);
+        self.panel = (a > 0.003).then_some(p);
+        self.panel
+    }
+
+    /// With glass letters: keeps the text coverage (G channel) before `compose` paints over it.
+    fn keep_mask(&mut self, rows: &[&mut [u8]], w: usize) {
+        if self.look.theme.is_none() {
+            if self.mask.capacity() > 0 {
+                self.mask = Vec::new();
+            }
+            return;
+        }
+        self.mask.clear();
+        for r in rows {
+            self.mask.extend((0..w).map(|x| r[x * 4 + 1]));
+        }
     }
 
     /// Point the block rotates around (canvas coordinates): the middle of the layout.
@@ -856,30 +1149,44 @@ impl Overlay {
             return;
         }
         let ri = role_idx(b.role);
-        let (center, layout, boxes) = {
+        // The arc bends the line letter by letter: a block without units is drawn per letter.
+        let curve = if b.role == Role::Main { self.look.curve } else { 0.0 };
+        let arc = curve.abs() > 0.01;
+        let split = b.units.as_ref().map(|u| u.0).or(arc.then_some(Split::Chars));
+        let (center, layout, boxes, lw) = {
             let unit_fmt = self.unit_fmt[ri].clone();
             let dw = self.dw.clone();
             let runs = self.font_runs(&b.text);
             let fonts = self.fonts.clone();
             let Some(l) = self.laid(&b.text, b.role, b.w, b.align) else { return };
             let center = Vector2 { x: l.left + l.w / 2.0, y: l.top + l.h / 2.0 };
-            let boxes = match &b.units {
-                Some((split, _)) => unit_boxes(l, &dw, &unit_fmt, &b.text, *split, &runs, &fonts).to_vec(),
+            let lw = l.w.max(1.0);
+            let boxes = match split {
+                Some(split) => unit_boxes(l, &dw, &unit_fmt, &b.text, split, &runs, &fonts).to_vec(),
                 None => Vec::new(),
             };
-            (center, l.layout.clone(), boxes)
+            (center, l.layout.clone(), boxes, lw)
+        };
+        let plain;
+        let units: Option<&Vec<Fx>> = match &b.units {
+            Some((_, fx)) => Some(fx),
+            None if arc => {
+                plain = vec![Fx::ID; boxes.len()];
+                Some(&plain)
+            }
+            None => None,
         };
         // Scale + rotate around the block's own center, then move it to its place on screen.
         let block_m = Matrix3x2::scale_around(b.fx.scale, b.fx.scale, center)
             * Matrix3x2::rotation_around(b.fx.rot, center)
             * Matrix3x2::translation(b.x + b.fx.dx + ox, b.y + b.fx.dy + oy);
 
-        match &b.units {
+        match units {
             None => {
                 let tm = paint::tmap(&self.look, &b.text);
                 self.shadowed(2, base_a, &block_m, &layout, 0.0, 0.0, &tm);
             }
-            Some((_, fxs)) => {
+            Some(fxs) => {
                 let tm = paint::tmap(&self.look, &b.text);
                 for (ub, fx) in boxes.iter().zip(fxs) {
                     let a = base_a * fx.alpha;
@@ -888,9 +1195,18 @@ impl Overlay {
                         continue;
                     }
                     let c = Vector2 { x: ub.x + ub.w / 2.0, y: ub.y + ub.h / 2.0 };
+                    // Along the arc: lower (or higher) toward the ends, turned with the curve.
+                    // The line never reaches below its own box (the next line is there): with
+                    // the ends down, the whole line is lifted.
+                    let (arc_dy, arc_rot) = if arc {
+                        let u = c.x - center.x;
+                        (curve * 0.5 * u * u / lw - curve.max(0.0) * 0.125 * lw, (curve * u / lw).atan().to_degrees())
+                    } else {
+                        (0.0, 0.0)
+                    };
                     let m = Matrix3x2::scale_around(fx.scale, fx.scale, c)
-                        * Matrix3x2::rotation_around(fx.rot, c)
-                        * Matrix3x2::translation(fx.dx, fx.dy)
+                        * Matrix3x2::rotation_around(fx.rot + arc_rot, c)
+                        * Matrix3x2::translation(fx.dx, fx.dy + arc_dy)
                         * block_m;
                     // A single shadow copy for units: halves the cost of many small draws.
                     let part = tm.get(ub.start..ub.start + ub.len).unwrap_or(&[]);
@@ -982,6 +1298,20 @@ fn unit_boxes<'a>(
         *slot = Some(v);
     }
     slot.as_deref().unwrap()
+}
+
+fn shape_signature(shapes: &[Shape]) -> u64 {
+    let mut h = DefaultHasher::new();
+    for s in shapes {
+        let p = match s.kind {
+            ShapeKind::Bar(p) => (p * 2000.0) as i32,
+            ShapeKind::Cover => -1,
+        };
+        for v in [p, s.x as i32, s.y as i32, s.w as i32, s.h as i32, (s.alpha * 100.0) as i32] {
+            v.hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 fn signature(blocks: &[Block]) -> u64 {

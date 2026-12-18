@@ -85,6 +85,10 @@ pub struct Ctx<'a> {
     pub card: Option<(&'a str, &'a str, f32)>,
     /// Current sound (for sound reaction).
     pub audio: Audio,
+    /// How far the song has got (0–1), if its length is known.
+    pub progress: Option<f32>,
+    /// Whether the playing song has an album cover (for the title card).
+    pub has_cover: bool,
 }
 
 /// Current summary of the sound the computer plays (values around 0–1).
@@ -109,6 +113,27 @@ pub struct Output {
     pub blocks: Vec<Block>,
     /// true if the next frame may differ (draw often).
     pub animating: bool,
+    /// Things that are not text: the progress line, the album cover.
+    pub shapes: Vec<Shape>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShapeKind {
+    /// Progress line; the value is how far the song has got (0–1).
+    Bar(f32),
+    /// The album cover.
+    Cover,
+}
+
+/// A shape on screen (screen pixels).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+    pub kind: ShapeKind,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub alpha: f32,
 }
 
 type StyleFn = fn(&Ctx, &mut dyn Measure) -> Output;
@@ -140,8 +165,15 @@ pub fn frame(c: &Ctx, m: &mut dyn Measure) -> Output {
         .map(|(_, f)| *f)
         .unwrap_or(sade);
     let mut out = f(c, m);
-    if c.s.style_opts().scatter {
+    let scattered = c.s.style_opts().scatter;
+    if !scattered {
+        prev_line(c, m, &mut out);
+    }
+    neon_sign(c, &mut out);
+    if scattered {
         scatter(c, m, &mut out);
+    } else {
+        progress_bar(c, m, &mut out);
     }
     if c.s.gap_dots {
         gap_dots(c, m, &mut out);
@@ -197,6 +229,110 @@ fn react(c: &Ctx, out: &mut Output) {
     out.animating = true;
 }
 
+/// The previous line, small and dim, above the current one.
+fn prev_line(c: &Ctx, m: &mut dyn Measure, out: &mut Output) {
+    if !c.s.show_prev || c.s.style == "akis" {
+        return;
+    }
+    let Some(i) = c.cur().filter(|&i| i > 0) else { return };
+    let text = c.text(i);
+    // The current line's block (in Typewriter only its start is typed so far).
+    let Some(mb) = out
+        .blocks
+        .iter()
+        .find(|b| b.role == Role::Main && b.text == text)
+        .or_else(|| out.blocks.iter().find(|b| b.role == Role::Main && text.starts_with(b.text.trim_end_matches(['▍', '\u{2007}']))))
+    else {
+        return;
+    };
+    let (x, w, align, y) = (mb.x, mb.w, mb.align, mb.y);
+    let pt = c.text(i - 1);
+    let (_, ph) = m.size(&pt, Role::Next, w, align);
+    let since = c.since(i);
+    let a = 0.75 * ease_out(since / 350.0);
+    let rise = (1.0 - ease_out(since / 350.0)) * c.px(8.0);
+    out.blocks.insert(0, Block { text: pt, role: Role::Next, x, y: y - ph - c.px(6.0) + rise, w, align, fx: Fx::alpha(a), units: None });
+    if since < 350.0 {
+        out.animating = true;
+    }
+}
+
+/// Thin line under the lyrics showing how far the song has got.
+fn progress_bar(c: &Ctx, m: &mut dyn Measure, out: &mut Output) {
+    let (true, Some(p)) = (c.s.progress_bar, c.progress) else { return };
+    if c.lines.is_empty() {
+        return;
+    }
+    let (x, w, cy) = c.anchor();
+    let align = c.align();
+    let (_, mh) = m.size("Ag", Role::Main, w, align);
+    let below = if c.s.show_next { c.px(6.0) + m.size("Ag", Role::Next, w, align).1 } else { 0.0 };
+    let bw = (w * 0.42).min(c.px(520.0));
+    let bx = match align {
+        Align::Left => x,
+        Align::Right => x + w - bw,
+        Align::Center => x + (w - bw) / 2.0,
+    };
+    let h = c.px(3.0).max(2.0);
+    out.shapes.push(Shape { kind: ShapeKind::Bar(p.clamp(0.0, 1.0)), x: bx, y: cy + mh / 2.0 + below + c.px(14.0), w: bw, h, alpha: 1.0 });
+}
+
+/// Neon sign (with the glow): when a line arrives its letters flicker on one by one, like
+/// tubes warming up, and every few seconds one letter buzzes off and on.
+fn neon_sign(c: &Ctx, out: &mut Output) {
+    let o = c.s.style_opts();
+    if !o.neon_sign || o.glow <= 0.0 {
+        return;
+    }
+    let cur = c.cur().map(|i| (c.text(i), c.since(i)));
+    // The buzzing letter: a new one every 2.6 s, flickering for its first 0.4 s.
+    let slot = (c.wall / 2.6) as u64;
+    let in_slot = c.wall - slot as f32 * 2.6;
+    let buzz_on = in_slot < 0.4;
+    let mut busy = buzz_on;
+    for (j, b) in out.blocks.iter_mut().enumerate() {
+        if b.role != Role::Main {
+            continue;
+        }
+        if b.units.is_none() {
+            let n = split_units(&b.text, Split::Chars).len();
+            b.units = Some((Split::Chars, vec![Fx::ID; n]));
+        }
+        let arriving = cur.as_ref().filter(|(t, _)| *t == b.text).map(|(_, since)| *since);
+        let Some((_, fxs)) = &mut b.units else { continue };
+        let n = fxs.len();
+        if n == 0 {
+            continue;
+        }
+        let buzz = (hash(slot, j as u64, 0xB22) % n as u64) as usize;
+        for (k, f) in fxs.iter_mut().enumerate() {
+            let mut a = 1.0;
+            if let Some(since) = arriving {
+                // Each letter lights at its own moment in the first ~0.45 s, flickering briefly.
+                let start = 40.0 + rnd(c.seed ^ b.text.len() as u64, k as u64, 0x7E0) * 380.0;
+                let e = since - start;
+                if e < 0.0 {
+                    a = 0.06;
+                } else if e < 220.0 {
+                    let step = (e / 45.0) as u64;
+                    a = if hash(k as u64, step, 0xF1C) % 3 == 0 { 0.15 } else { 1.0 };
+                }
+                if since < 700.0 {
+                    busy = true;
+                }
+            }
+            if buzz_on && k == buzz {
+                let step = (in_slot * 22.0) as u64;
+                a *= if hash(slot, step, 0xB0B) % 2 == 0 { 0.2 } else { 1.0 };
+            }
+            f.alpha *= a;
+        }
+    }
+    if busy {
+        out.animating = true;
+    }
+}
+
 /// Title card: when the song changes, the title and artist appear above the lyrics, then fade.
 fn title_card(c: &Ctx, m: &mut dyn Measure, (title, artist, age): (&str, &str, f32), out: &mut Output) {
     if title.is_empty() || age >= CARD_SECS {
@@ -214,6 +350,15 @@ fn title_card(c: &Ctx, m: &mut dyn Measure, (title, artist, age): (&str, &str, f
     let y_artist = bottom - ah;
     let y_title = y_artist - th - c.px(2.0);
     out.blocks.push(Block { text: title.to_string(), role: Role::Main, x, y: y_title + rise, w, align, fx: Fx::alpha(a), units: None });
+    if c.s.cover_card && c.has_cover {
+        let size = (mh * 2.2).max(c.px(48.0));
+        let cx = match align {
+            Align::Left => x,
+            Align::Right => x + w - size,
+            Align::Center => x + (w - size) / 2.0,
+        };
+        out.shapes.push(Shape { kind: ShapeKind::Cover, x: cx, y: y_title + rise - size - c.px(10.0), w: size, h: size, alpha: a });
+    }
     if !artist.is_empty() {
         out.blocks.push(Block { text: artist.to_string(), role: Role::Next, x, y: y_artist + rise, w, align, fx: Fx::alpha(a * 0.85), units: None });
     }
@@ -672,7 +817,7 @@ fn intro(c: &Ctx, m: &mut dyn Measure) -> Output {
         let (_, h) = m.size(&t, Role::Next, w, align);
         blocks.push(Block { text: t, role: Role::Next, x, y: cy - h / 2.0, w, align, fx: Fx::ID, units: None });
     }
-    Output { blocks, animating: false }
+    Output { blocks, animating: false, shapes: Vec::new() }
 }
 
 /// Fades the previous line out in place (during transitions).
@@ -715,7 +860,7 @@ fn sade(c: &Ctx, m: &mut dyn Measure) -> Output {
     let fading = fade_prev(c, m, i, 140.0, -c.px(4.0), &mut blocks);
     let p = ease_out((t - 120.0) / 240.0);
     main_and_next(c, m, i, Fx { dy: (1.0 - p) * c.px(6.0), alpha: p, ..Fx::ID }, None, &mut blocks);
-    Output { blocks, animating: fading || t < 400.0 }
+    Output { blocks, animating: fading || t < 400.0, shapes: Vec::new() }
 }
 
 /// Karaoke: words light up as they are sung, and the sung word lifts slightly.
@@ -741,7 +886,7 @@ fn karaoke(c: &Ctx, m: &mut dyn Measure) -> Output {
     let fading = fade_prev(c, m, i, 140.0, -c.px(4.0), &mut blocks);
     let a = ease_out((t - 100.0) / 200.0);
     main_and_next(c, m, i, Fx::alpha(a), Some((Split::Words, units)), &mut blocks);
-    Output { blocks, animating: fading || t < span + 400.0 }
+    Output { blocks, animating: fading || t < span + 400.0, shapes: Vec::new() }
 }
 
 /// Jitter: letters tremble all the time; the jolt is strong when the line arrives, then settles.
@@ -765,7 +910,7 @@ fn titrek(c: &Ctx, m: &mut dyn Measure) -> Output {
         .collect();
     let a = ease_out(t / 90.0);
     main_and_next(c, m, i, Fx::alpha(a), Some((Split::Chars, units)), &mut blocks);
-    Output { blocks, animating: c.motion() > 0.0 || t < 500.0 }
+    Output { blocks, animating: c.motion() > 0.0 || t < 500.0, shapes: Vec::new() }
 }
 
 /// Typewriter: letters are typed one by one, with a blinking cursor at the end.
@@ -803,7 +948,7 @@ fn daktilo(c: &Ctx, m: &mut dyn Measure) -> Output {
             });
         }
     }
-    Output { blocks, animating: true }
+    Output { blocks, animating: true, shapes: Vec::new() }
 }
 
 /// Word by word: each word pops in, growing, as it is sung; the old line escapes upward.
@@ -849,7 +994,7 @@ fn pop(c: &Ctx, m: &mut dyn Measure) -> Output {
         })
         .collect();
     main_and_next(c, m, i, Fx::ID, Some((Split::Words, units)), &mut blocks);
-    Output { blocks, animating: t < c.span(i) + 400.0 }
+    Output { blocks, animating: t < c.span(i) + 400.0, shapes: Vec::new() }
 }
 
 /// Wave: letters rise and fall in a continuous, soft wave.
@@ -870,7 +1015,7 @@ fn dalga(c: &Ctx, m: &mut dyn Measure) -> Output {
     let fading = fade_prev(c, m, i, 160.0, 0.0, &mut blocks);
     let a = ease_out((t - 100.0) / 260.0);
     main_and_next(c, m, i, Fx::alpha(a), Some((Split::Chars, units)), &mut blocks);
-    Output { blocks, animating: fading || c.motion() > 0.0 || t < 400.0 }
+    Output { blocks, animating: fading || c.motion() > 0.0 || t < 400.0, shapes: Vec::new() }
 }
 
 /// Flow: recent lines stack up; the new line enters from below, older ones slide up and fade.
@@ -913,7 +1058,7 @@ fn akis(c: &Ctx, m: &mut dyn Measure) -> Output {
         }
         y -= gap;
     }
-    Output { blocks, animating: t < 360.0 }
+    Output { blocks, animating: t < 360.0, shapes: Vec::new() }
 }
 
 /// Fades the previous line by scattering it letter by letter; `f(letter, letter count, progress)` is each letter's motion.
@@ -958,7 +1103,7 @@ fn yagmur(c: &Ctx, m: &mut dyn Measure) -> Output {
         })
         .collect();
     main_and_next(c, m, i, Fx::ID, Some((Split::Chars, units)), &mut blocks);
-    Output { blocks, animating: fading || t < spread + 450.0 }
+    Output { blocks, animating: fading || t < spread + 450.0, shapes: Vec::new() }
 }
 
 /// Wind: letters blow in from the left and sway in a light breeze; the old line flies off to the right.
@@ -996,7 +1141,7 @@ fn ruzgar(c: &Ctx, m: &mut dyn Measure) -> Output {
         })
         .collect();
     main_and_next(c, m, i, Fx::ID, Some((Split::Chars, units)), &mut blocks);
-    Output { blocks, animating: fading || t < n as f32 * stagger + 560.0 || c.motion() > 0.0 }
+    Output { blocks, animating: fading || t < n as f32 * stagger + 560.0 || c.motion() > 0.0, shapes: Vec::new() }
 }
 
 /// Burst: the new line shoots out letter by letter from the middle; the old line shatters in every direction.
@@ -1029,7 +1174,7 @@ fn patlama(c: &Ctx, m: &mut dyn Measure) -> Output {
         })
         .collect();
     main_and_next(c, m, i, Fx::ID, Some((Split::Chars, units)), &mut blocks);
-    Output { blocks, animating: fading || t < 90.0 + n as f32 / 2.0 * stagger + 320.0 }
+    Output { blocks, animating: fading || t < 90.0 + n as f32 / 2.0 * stagger + 320.0, shapes: Vec::new() }
 }
 
 #[cfg(test)]
@@ -1068,7 +1213,7 @@ mod tests {
         for (id, _) in STYLES {
             s.style = id.to_string();
             for ms in [0, 1000, 1100, 2500, 3050, 5200, 9000] {
-                let c = Ctx { lines: &l, song_ms: ms, wall: 1.3, seed: 7, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default() };
+                let c = Ctx { lines: &l, song_ms: ms, wall: 1.3, seed: 7, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default(), progress: None, has_cover: false };
                 let out = frame(&c, &mut Fake);
                 for b in &out.blocks {
                     assert!(b.fx.alpha.is_finite() && b.x.is_finite() && b.y.is_finite(), "{id}");
@@ -1089,7 +1234,7 @@ mod tests {
         let mut s = Settings { style: "sade".into(), ..Settings::default() };
         s.style_opts.insert("sade".into(), crate::settings::StyleOpts { scatter: true, ..Default::default() });
         let mk = |ms| {
-            let c = Ctx { lines: &l, song_ms: ms, wall: 0.0, seed: 42, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default() };
+            let c = Ctx { lines: &l, song_ms: ms, wall: 0.0, seed: 42, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default(), progress: None, has_cover: false };
             frame(&c, &mut Fake).blocks.last().map(|b| (b.x, b.y)).unwrap()
         };
         assert_eq!(mk(5500), mk(5600));
@@ -1104,7 +1249,7 @@ mod tests {
         s.style_opts.insert("sade".into(), crate::settings::StyleOpts { scatter: true, copies: 6, ..Default::default() });
         for (ms, mixed) in [1500, 3100, 3500, 9000, 15000].into_iter().flat_map(|ms| [(ms, false), (ms, true)]) {
             s.style_opts.get_mut("sade").unwrap().copy_styles = mixed;
-            let c = Ctx { lines: &l, song_ms: ms, wall: 0.0, seed: 3, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default() };
+            let c = Ctx { lines: &l, song_ms: ms, wall: 0.0, seed: 3, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default(), progress: None, has_cover: false };
             let out = frame(&c, &mut Fake);
             let i = c.cur().unwrap();
             let main: Vec<&Block> = out.blocks.iter().filter(|b| b.role == Role::Main && b.text == c.text(i)).collect();
@@ -1137,7 +1282,7 @@ mod tests {
         }
         // A line stays in place while it is visible.
         let at = |ms| {
-            let c = Ctx { lines: &l, song_ms: ms, wall: 0.0, seed: 3, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default() };
+            let c = Ctx { lines: &l, song_ms: ms, wall: 0.0, seed: 3, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default(), progress: None, has_cover: false };
             let out = frame(&c, &mut Fake);
             out.blocks.iter().filter(|b| b.text == c.text(c.cur().unwrap())).map(|b| (b.x as i32, b.y as i32)).collect::<Vec<_>>()
         };
@@ -1150,7 +1295,7 @@ mod tests {
         let mut s = Settings { style: "daktilo".into(), ..Settings::default() };
         s.style_opts.insert("daktilo".into(), crate::settings::StyleOpts { scatter: true, copies: 3, ..Default::default() });
         let at = |ms| {
-            let c = Ctx { lines: &l, song_ms: ms, wall: 0.0, seed: 5, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default() };
+            let c = Ctx { lines: &l, song_ms: ms, wall: 0.0, seed: 5, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default(), progress: None, has_cover: false };
             let out = frame(&c, &mut Fake);
             // Left edge of the typed part (for each copy).
             out.blocks.iter().filter(|b| b.role == Role::Main).map(|b| (b.x as i32, b.y as i32, b.text.chars().count())).collect::<Vec<_>>()
@@ -1169,7 +1314,7 @@ mod tests {
         let s = Settings { style: "rastgele".into(), ..Settings::default() };
         let mut fake = Fake;
         let sig = |ms: i64, f: &mut Fake| {
-            let c = Ctx { lines: &l, song_ms: ms, wall: 0.4, seed: 9, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default() };
+            let c = Ctx { lines: &l, song_ms: ms, wall: 0.4, seed: 9, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default(), progress: None, has_cover: false };
             let o = frame(&c, f);
             format!("{:?}", o.blocks.iter().map(|b| (b.units.as_ref().map(|u| u.0), b.role)).collect::<Vec<_>>())
         };

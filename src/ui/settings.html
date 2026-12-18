@@ -435,6 +435,14 @@
       <label for="motion">Motion</label>
       <div class="ctl"><input type="range" id="motion" min="0" max="1" step="0.01"><span class="val" data-for="motion"></span></div>
     </div>
+    <div class="row">
+      <label for="karaoke">Karaoke</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="karaoke"><span></span></span></div>
+    </div>
+    <div class="row" id="karaoke_pop-row">
+      <label for="karaoke_pop">Sung letter</label>
+      <div class="ctl"><input type="range" id="karaoke_pop" min="0" max="1" step="0.05"><span class="val" data-for="karaoke_pop"></span></div>
+    </div>
   </section>
 
   <section>
@@ -596,6 +604,39 @@
   <section>
     <h2>Layout</h2>
     <div class="row">
+      <label>Layout</label>
+      <div class="ctl">
+        <div class="seg" data-key="layout">
+          <button value="normal">Normal</button><button value="scattered">Scattered</button><button value="rings">Rings</button><button value="cascade">Cascade</button><button value="circle">Circle</button>
+        </div>
+      </div>
+    </div>
+    <p class="hint" id="layout-hint"></p>
+    <div class="row" id="layout_order-row">
+      <label>Order</label>
+      <div class="ctl">
+        <div class="seg" data-key="layout_order">
+          <button value="sequence">In order</button><button value="shuffle">Shuffled</button>
+        </div>
+      </div>
+    </div>
+    <div class="row" id="extra-row">
+      <label>Extra lines</label>
+      <div class="ctl">
+        <div class="seg" data-key="extra">
+          <button value="none">None</button><button value="trail">Trail</button><button value="copies">Copies</button>
+        </div>
+      </div>
+    </div>
+    <div class="row" id="extra_count-row">
+      <label for="extra_count">How many</label>
+      <div class="ctl"><input type="range" id="extra_count" min="1" max="6" step="1"><span class="val" data-for="extra_count"></span></div>
+    </div>
+    <div class="row" id="copy_styles-row">
+      <label for="copy_styles">Mixed styles</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="copy_styles"><span></span></span></div>
+    </div>
+    <div class="row">
       <label for="curve">Arc</label>
       <div class="ctl"><input type="range" id="curve" min="-1" max="1" step="0.05"><span class="val" data-for="curve"></span></div>
     </div>
@@ -683,18 +724,6 @@
     <h2>Style options · <span id="so-name"></span></h2>
     <p class="hint">Applies to the selected style only; each style remembers its own options.</p>
     <div class="row">
-      <label for="so_scatter">Scattered layout</label>
-      <div class="ctl"><span class="switch"><input type="checkbox" id="so_scatter"><span></span></span></div>
-    </div>
-    <div class="row" id="copies-row">
-      <label for="so_copies">Copies</label>
-      <div class="ctl"><input type="range" id="so_copies" data-opt="copies" min="0" max="6" step="1"><span class="val" data-for="so_copies"></span></div>
-    </div>
-    <div class="row" id="copy-styles-row">
-      <label for="so_copy_styles">Mixed styles</label>
-      <div class="ctl"><span class="switch"><input type="checkbox" id="so_copy_styles"><span></span></span></div>
-    </div>
-    <div class="row">
       <label for="so_glow">Neon glow</label>
       <div class="ctl"><input type="range" id="so_glow" data-opt="glow" min="0" max="1" step="0.01"><span class="val" data-for="so_glow"></span></div>
     </div>
@@ -780,6 +809,7 @@
       title_card: true, gap_dots: true, presets: [],
       color_source: "palette", theme: "none", panel: "none", theme_blur: 0.5, curve: 0,
       show_prev: false, progress_bar: false, cover_card: true,
+      layout: "normal", layout_order: "sequence", extra: "none", extra_count: 3, copy_styles: false, karaoke: false, karaoke_pop: 0.5,
       src_spotify: true, src_apple: true, src_ytmusic: true, src_browser: true,
       style_opts: {}
     },
@@ -802,7 +832,8 @@
     so_glow_size: pct,
     theme_blur: pct,
     curve: (v) => (Math.abs(v) < 0.01 ? "Straight" : (v > 0 ? "Smile " : "Frown ") + Math.round(Math.abs(v) * 100) + "%"),
-    so_copies: (v) => (v === 0 ? "None" : String(v)),
+    extra_count: (v) => (s.extra === "copies" ? (v === 1 ? "1 copy" : v + " copies") : (v === 1 ? "1 line" : v + " lines")),
+    karaoke_pop: (v) => (v === 0 ? "Just lit" : pct(v)),
     so_outline: (v) => (v === 0 ? "Off" : pct(v)),
     so_glitch: (v) => (v === 0 ? "Off" : pct(v)),
     so_backdrop: (v) => (v === 0 ? "Off" : pct(v)),
@@ -828,7 +859,6 @@
   // --- Styles (ids match src/styles.rs) ---
   const STYLES = [
     ["sade", "Simple", "The line fades in softly"],
-    ["karaoke", "Karaoke", "Words light up as they are sung"],
     ["titrek", "Jitter", "Letters tremble and jolt on entry"],
     ["daktilo", "Typewriter", "Typed letter by letter"],
     ["pop", "Word by word", "Words pop in one by one"],
@@ -1335,12 +1365,6 @@
     else m[status.song_key] = v;
     set("song_offsets", m);
   });
-  $("so_copy_styles").addEventListener("change", (e) => {
-    set("style_opts", { ...(s.style_opts || {}), [s.style]: { ...opts(), copy_styles: e.target.checked } });
-  });
-  $("so_scatter").addEventListener("change", (e) => {
-    set("style_opts", { ...(s.style_opts || {}), [s.style]: { ...opts(), scatter: e.target.checked } });
-  });
   for (const input of document.querySelectorAll("input[data-opt]")) {
     input.addEventListener("input", () => {
       const o = opts();
@@ -1351,7 +1375,7 @@
 
   // --- Switches ---
   $("show_next").addEventListener("change", (e) => set("show_next", e.target.checked));
-  for (const k of ["title_card", "gap_dots", "hide_fullscreen", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "cover_card", "show_prev", "progress_bar"]) {
+  for (const k of ["title_card", "gap_dots", "hide_fullscreen", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "cover_card", "show_prev", "progress_bar", "karaoke", "copy_styles"]) {
     $(k).addEventListener("change", (e) => set(k, e.target.checked));
   }
 
@@ -1543,15 +1567,25 @@
       document.querySelector(`.val[data-for="${input.id}"]`).textContent = fmt[input.id](v);
     }
     $("glow-size-row").classList.toggle("off", o.glow === 0);
-    $("so_scatter").checked = !!o.scatter;
-    $("copies-row").classList.toggle("off", !o.scatter);
-    $("so_copy_styles").checked = !!o.copy_styles;
-    $("copy-styles-row").classList.toggle("off", !o.scatter || o.copies === 0);
     // Font mode
     for (const r of document.querySelectorAll(".font-row")) r.hidden = !r.dataset.modes.split(" ").includes(s.font_mode);
     renderFontPalette();
     $("show_next").checked = s.show_next;
-    for (const k of ["title_card", "gap_dots", "hide_fullscreen", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "cover_card", "show_prev", "progress_bar"]) $(k).checked = !!s[k];
+    for (const k of ["title_card", "gap_dots", "hide_fullscreen", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "cover_card", "show_prev", "progress_bar", "karaoke", "copy_styles"]) $(k).checked = !!s[k];
+    $("karaoke_pop-row").classList.toggle("off", !s.karaoke);
+    const spread = s.layout !== "normal";
+    const composed = spread && s.layout !== "scattered";
+    $("layout_order-row").hidden = !composed;
+    $("extra-row").classList.toggle("off", !spread);
+    $("extra_count-row").classList.toggle("off", !spread || s.extra === "none");
+    $("copy_styles-row").classList.toggle("off", !spread || s.extra !== "copies");
+    $("layout-hint").textContent = {
+      scattered: "Each line at a random spot on the screen.",
+      rings: "Lines stack on nested arcs, one ring each. Experimental.",
+      cascade: "Two stairs of tilted lines lead down to a smile. Experimental.",
+      circle: "Lines go around a circle. Experimental.",
+    }[s.layout] || "";
+    $("layout-hint").hidden = !spread;
     $("cover_card-row").classList.toggle("off", !s.title_card);
     $("theme_blur-row").classList.toggle("off", s.theme === "none" && s.panel === "none");
     $("so_neon_sign").checked = !!o.neon_sign;

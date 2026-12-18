@@ -71,16 +71,16 @@ pub fn run(dir: &str) -> windows::core::Result<()> {
             ("dagilim_harf_rastgele", "titrek", r##"{"color_mode":"dagilim","dist_unit":"harf","dist_order":"rastgele","colors":["#ffd166","#06d6a0","#ef476f"]}"##),
             ("gokkusagi", "sade", r##"{"color_mode":"gokkusagi"}"##),
             ("neon_sade", "sade", r##"{"colors":["#3df2ff"],"shadow":0,"style_opts":{"sade":{"glow":0.8,"glow_size":0.5}}}"##),
-            ("neon_karaoke_dagilim", "karaoke", r##"{"color_mode":"dagilim","colors":["#ff4fd8","#3df2ff"],"style_opts":{"karaoke":{"glow":1.0,"glow_size":0.8}}}"##),
+            ("neon_karaoke_dagilim", "sade", r##"{"karaoke":true,"color_mode":"dagilim","colors":["#ff4fd8","#3df2ff"],"style_opts":{"sade":{"glow":1.0,"glow_size":0.8}}}"##),
             ("neon_gokkusagi_dalga", "dalga", r##"{"color_mode":"gokkusagi","shadow":0,"style_opts":{"dalga":{"glow":0.6,"glow_size":0.3}}}"##),
             ("font_secili_satir", "sade", r##"{"font_mode":"secili","fonts":["Georgia","Consolas","Segoe Script","Impact"]}"##),
-            ("font_rastgele_kelime", "karaoke", r##"{"font_mode":"rastgele","font_unit":"kelime"}"##),
+            ("font_rastgele_kelime", "sade", r##"{"karaoke":true,"font_mode":"rastgele","font_unit":"kelime"}"##),
             ("font_rastgele_kelime_titrek", "titrek", r##"{"font_mode":"rastgele","font_unit":"kelime"}"##),
             ("daginik_titrek_neon", "titrek", r##"{"colors":["#ffd166"],"style_opts":{"titrek":{"scatter":true,"glow":0.5}}}"##),
             ("daginik_kopya6", "sade", r##"{"style_opts":{"sade":{"scatter":true,"copies":6}}}"##),
             ("daginik_kopya6_farkli", "sade", r##"{"style_opts":{"sade":{"scatter":true,"copies":6,"copy_styles":true}}}"##),
             ("daginik_kopya6_farkli_neon", "sade", r##"{"colors":["#3df2ff"],"style_opts":{"sade":{"scatter":true,"copies":6,"copy_styles":true,"glow":0.5}}}"##),
-            ("daginik_kopya3_neon_karaoke", "karaoke", r##"{"color_mode":"gokkusagi","style_opts":{"karaoke":{"scatter":true,"copies":3,"glow":0.5}}}"##),
+            ("daginik_kopya3_neon_karaoke", "sade", r##"{"karaoke":true,"color_mode":"gokkusagi","style_opts":{"sade":{"scatter":true,"copies":3,"glow":0.5}}}"##),
         ];
         for (name, style, json) in looks {
             let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
@@ -127,6 +127,16 @@ pub fn run_on_wallpaper(dir: &str) -> windows::core::Result<()> {
             Line { time_ms: 9_000, text: "For the ones that I had to defend".into(), ..Default::default() },
         ];
         let looks: &[(&str, &str)] = &[
+            ("lay_rings_trail3", r##"{"layout":"rings","trail":3,"width":0.55,"anchor_y":0.45,"many":1}"##),
+            ("lay_cascade_trail5", r##"{"layout":"cascade","trail":5,"width":0.8,"anchor_y":0.5,"many":1}"##),
+            ("lay_circle_trail4", r##"{"layout":"circle","trail":4,"width":0.45,"anchor_y":0.5,"many":1}"##),
+            ("lay_circle_shuffle", r##"{"layout":"circle","layout_order":"shuffle","trail":4,"width":0.45,"anchor_y":0.5,"many":1}"##),
+            ("lay_scatter_trail3", r##"{"style_opts":{"sade":{"scatter":true}},"trail":3,"many":1}"##),
+            ("karaoke", r##"{"karaoke":true,"size":56,"karaoke_pop":0.7}"##),
+            ("lay_circle_copies5", r##"{"layout":"circle","extra":"copies","extra_count":5,"width":0.45,"anchor_y":0.5,"many":1}"##),
+            ("lay_rings_copies_mixed", r##"{"layout":"rings","extra":"copies","extra_count":3,"copy_styles":true,"width":0.55,"anchor_y":0.45,"many":1}"##),
+            ("lay_scattered_copies4", r##"{"layout":"scattered","extra":"copies","extra_count":4,"many":1}"##),
+            ("karaoke_rings", r##"{"karaoke":true,"layout":"rings","trail":2,"width":0.55,"anchor_y":0.45,"many":1}"##),
             ("tex_glass", r##"{"theme":"glass","size":64,"font_weight":800}"##),
             ("tex_glass_blur0", r##"{"theme":"glass","theme_blur":0,"size":64,"font_weight":800}"##),
             ("tex_frost", r##"{"theme":"frost","size":64,"font_weight":800}"##),
@@ -157,11 +167,29 @@ pub fn run_on_wallpaper(dir: &str) -> windows::core::Result<()> {
             if short {
                 lines[1].text = "Kayboldum".into();
             }
+            let many = json.contains("\"many\"");
+            if many {
+                let texts = [
+                    "I've held on for as long as I can",
+                    "Gözlerin bir deniz",
+                    "ben içinde kayboldum",
+                    "For the ones that I had to defend",
+                    "Gece uzun, yol uzun",
+                    "We were young and we were free",
+                    "Sustum, sen konuştun",
+                    "Every light in the city",
+                    "Gözlerin bir deniz, ben içinde kayboldum",
+                    "Hold me close",
+                    "Bir şarkı daha",
+                    "Until the morning comes",
+                ];
+                lines = texts.iter().enumerate().map(|(k, t)| Line { time_ms: 1_000 + 3_000 * k as i64, text: (*t).into(), ..Default::default() }).collect();
+            }
             let with_card = name.starts_with("card");
             if with_card {
                 ov.set_cover(Some(cover.clone()));
             }
-            let song_ms = if name.starts_with("neon_sign") { 5_250 } else { 6_500 };
+            let song_ms = if many { 1_000 + 3_000 * 8 + 1_500 } else if name.starts_with("neon_sign") { 5_250 } else { 6_500 };
             let mut shot = None;
             // A few frames, so the glass panel has faded in.
             for k in 0..40 {
@@ -175,6 +203,25 @@ pub fn run_on_wallpaper(dir: &str) -> windows::core::Result<()> {
             write_bmp_over(&format!("{dir}/wall_{name}.bmp"), (x, y, w, h), &px, &wall).ok();
         }
         let _ = DestroyWindow(hwnd);
+    }
+    Ok(())
+}
+
+/// Development tool: `lyricsinwall.exe --snapshot-editor <folder>`. The position editor's
+/// layer for every layout, drawn without showing it.
+pub fn run_editor(dir: &str) -> windows::core::Result<()> {
+    let _ = std::fs::create_dir_all(dir);
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let area = (0.0, 0.0, 1920.0, 1040.0);
+    for layout in 0..crate::styles::LAYOUTS.len() {
+        let pos = crate::editor::Pos { x: 0.5, y: 0.5, w: 0.55, layout, shuffle: false, extra: 1, count: 3 };
+        let o = crate::editor::Opts { area, scale: 1.0, size: 34.0, show_next: true, show_prev: false, pos, hidden: true };
+        crate::editor::open(o, |_, _| {});
+        if let Some((w, h, px)) = crate::editor::take_pixels() {
+            write_bmp(&format!("{dir}/editor_{}.bmp", crate::styles::LAYOUTS[layout]), w, h, &px).ok();
+        }
     }
     Ok(())
 }

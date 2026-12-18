@@ -527,11 +527,20 @@ impl Overlay {
 
     /// How far the arc moves the ends of a line of width `lw` (pixels).
     fn arc_grow(&self, b: &Block, lw: f32) -> f32 {
+        if b.fx.bend != 0.0 {
+            // Sagitta of the arc (the ends move this far off the straight line).
+            let k = b.fx.bend.abs();
+            let phi = (lw * 0.5 * k).min(std::f32::consts::PI);
+            return (1.0 - phi.cos()) / k + 0.1 * lw * phi.min(1.0);
+        }
         if b.role == Role::Main { self.look.curve.abs() * 0.13 * lw } else { 0.0 }
     }
 
     /// How far above its box a bent line reaches (pixels).
     fn arc_rise(&self, b: &Block, lw: f32) -> f32 {
+        if b.fx.bend != 0.0 {
+            return self.arc_grow(b, lw);
+        }
         if b.role == Role::Main { self.look.curve.abs() * 0.125 * lw } else { 0.0 }
     }
 
@@ -1150,8 +1159,9 @@ impl Overlay {
         }
         let ri = role_idx(b.role);
         // The arc bends the line letter by letter: a block without units is drawn per letter.
-        let curve = if b.role == Role::Main { self.look.curve } else { 0.0 };
-        let arc = curve.abs() > 0.01;
+        let curve = if b.role == Role::Main && b.fx.bend == 0.0 { self.look.curve } else { 0.0 };
+        let bend = b.fx.bend;
+        let arc = curve.abs() > 0.01 || bend != 0.0;
         let split = b.units.as_ref().map(|u| u.0).or(arc.then_some(Split::Chars));
         let (center, layout, boxes, lw) = {
             let unit_fmt = self.unit_fmt[ri].clone();
@@ -1198,15 +1208,21 @@ impl Overlay {
                     // Along the arc: lower (or higher) toward the ends, turned with the curve.
                     // The line never reaches below its own box (the next line is there): with
                     // the ends down, the whole line is lifted.
-                    let (arc_dy, arc_rot) = if arc {
+                    let (arc_dx, arc_dy, arc_rot) = if bend != 0.0 {
+                        // On a circle of radius 1 / bend: the letter keeps its distance along
+                        // the line and turns with the circle.
                         let u = c.x - center.x;
-                        (curve * 0.5 * u * u / lw - curve.max(0.0) * 0.125 * lw, (curve * u / lw).atan().to_degrees())
+                        let phi = u * bend;
+                        (phi.sin() / bend - u, (1.0 - phi.cos()) / bend, phi.to_degrees())
+                    } else if arc {
+                        let u = c.x - center.x;
+                        (0.0, curve * 0.5 * u * u / lw - curve.max(0.0) * 0.125 * lw, (curve * u / lw).atan().to_degrees())
                     } else {
-                        (0.0, 0.0)
+                        (0.0, 0.0, 0.0)
                     };
                     let m = Matrix3x2::scale_around(fx.scale, fx.scale, c)
                         * Matrix3x2::rotation_around(fx.rot + arc_rot, c)
-                        * Matrix3x2::translation(fx.dx, fx.dy + arc_dy)
+                        * Matrix3x2::translation(fx.dx + arc_dx, fx.dy + arc_dy)
                         * block_m;
                     // A single shadow copy for units: halves the cost of many small draws.
                     let part = tm.get(ub.start..ub.start + ub.len).unwrap_or(&[]);
@@ -1322,7 +1338,7 @@ fn signature(blocks: &[Block]) -> u64 {
         b.text.hash(&mut h);
         b.role.hash(&mut h);
         b.align.hash(&mut h);
-        for v in [b.x, b.y, b.w, b.fx.dx, b.fx.dy, b.fx.scale * 100.0, b.fx.rot * 10.0, b.fx.alpha * 100.0] {
+        for v in [b.x, b.y, b.w, b.fx.dx, b.fx.dy, b.fx.scale * 100.0, b.fx.rot * 10.0, b.fx.alpha * 100.0, b.fx.bend * 1e5] {
             q(v).hash(&mut h);
         }
         if let Some((_, fx)) = &b.units {
@@ -1453,6 +1469,7 @@ fn is_copy(a: &Block, b: &Block) -> bool {
         && a.align == b.align
         && a.fx.scale == b.fx.scale
         && a.fx.alpha == b.fx.alpha
+        && a.fx.bend == b.fx.bend
         && a.units == b.units
 }
 

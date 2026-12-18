@@ -16,7 +16,7 @@ A small Windows tool written in Rust that writes the **synced lyrics** of the so
 ## How it works
 
 1. **Playing song:** title, artist, duration and position are read from the Windows media session (Global System Media Transport Controls). The Spotify, Apple Music and YouTube Music apps and browsers (YouTube, YouTube Music) are supported; each can be turned off in the settings. With several sessions, the one playing (and the one shown before) wins. Browser title decorations such as "(Official Video)" or "| Channel" are stripped and "Artist - Song" is split.
-2. **Your own lyrics:** put `Artist - Song.lrc` (or `Song.lrc`, or any .lrc with `[ar:]`/`[ti:]` tags) into `%APPDATA%\Lyricsinwall\lyrics` and it is used before anything is looked up online. With inline `<mm:ss.xx>` stamps (word-by-word timing) the Karaoke and Word by word styles light each word up at exactly that moment.
+2. **Your own lyrics:** put `Artist - Song.lrc` (or `Song.lrc`, or any .lrc with `[ar:]`/`[ti:]` tags) into `%APPDATA%\Lyricsinwall\lyrics` and it is used before anything is looked up online. With inline `<mm:ss.xx>` stamps (word-by-word timing) Karaoke and the Word by word style light each word up at exactly that moment.
 3. **Lyrics:** time-stamped (LRC) lyrics come from the open [LRCLIB](https://lrclib.net) API. This runs in a child process (`--fetch`) that starts once per song and exits, so the HTTP/TLS libraries never hold memory in the main process.
 4. **Drawing:** text is drawn with DirectWrite only (no Direct2D/Direct3D is loaded) into a transparent bitmap and pushed to the desktop with per-pixel alpha through `UpdateLayeredWindow`. On every frame the window is only as big as the text; frames whose image does not change are not drawn at all.
 
@@ -25,7 +25,6 @@ A small Windows tool written in Rust that writes the **synced lyrics** of the so
 | Style | Behavior |
 |---|---|
 | Simple | The line fades in softly, with the next line below |
-| Karaoke | Words light up as they are sung; the sung word lifts slightly |
 | Jitter | Letters tremble; a strong jolt when the line arrives, then it settles |
 | Typewriter | Typed letter by letter, with a blinking cursor at the end |
 | Word by word | Each word pops in the moment it is sung |
@@ -37,6 +36,8 @@ A small Windows tool written in Rust that writes the **synced lyrics** of the so
 | Random | Every line comes in a different style; two lines in a row never share one |
 
 The "Motion" setting sets how strong jitter, waves, tilt and similar motion are.
+
+**Karaoke** works on top of any style: the line lights up letter by letter as it is sung, and the letter being sung grows and lifts a little (**Sung letter** sets how much; at 0 the letters only light up). Settings saved with the old Karaoke style switch to Simple with Karaoke on.
 
 ### Colors
 
@@ -71,11 +72,26 @@ The **Blur** slider sets how soft the wallpaper behind the glass gets. Glass nee
 
 ### Layout
 
+- **Layout:** where the lines go. **Normal** is the style's own layout. **Scattered**: each line sits at a random spot on the screen, slightly tilted; the spot comes from the line's text, so a line never moves while it is visible (each text then has its own small window; no screen-sized canvas is kept). The other three are compositions: the lines take spots of a shape in the text area:
+
+  | Layout | Shape |
+  |---|---|
+  | Rings | Nested arcs, one ring per line, from the outer ring inward; each arc sits a little off the middle, the other way from the one before |
+  | Cascade | A stair of lines rising to the right on the left, a stair falling to the right on the right, and a smile at the bottom |
+  | Circle | Six arcs around a circle; the lower ones are turned so they stay readable |
+
+  **Order** picks how the lines take the spots: in order, or shuffled (every round of lines still uses every spot once). Lines too long for their spot get smaller, and wrap if they would get too small.
+- **Extra lines** (not in the normal layout), one kind at a time so they never compete for room, with **How many** (1–6):
+  - **Trail:** earlier lines stay on screen, fainter the older they are. In the scattered layout a line that would touch a newer one is left out; in a composition there is at most one line per spot.
+  - **Copies:** the current line also appears elsewhere. Scattered: each copy at a random spot at a clearly different angle, with gaps between them taking their tilted boxes into account, so they never touch each other or the previous/next line (if there is no room, fewer copies appear); they are stamped, rotated, from the painted main line. Composition: copies fill the free spots of the shape, going on around it from the current line.
+    - **Mixed styles:** each copy comes in a style different from the main one and from the others (one trembles, one waves, one is typed…). Copies are then drawn one by one, so this costs more.
+
+  > **Experimental:** the Rings, Cascade and Circle compositions are new and not fully tested yet. They can clash with the glass panel behind the text (the panel is sized for the normal text area, not for the shape) and with other effects, and may show visual glitches such as overlapping or clipped lines on some screen sizes and text lengths.
 - **Arc:** the line bends into a smile or a frown, each letter turned along the curve.
 - **Previous line:** the line just sung stays above the current one, small and dim.
 - **Song progress:** a thin line under the lyrics showing how far the song has got.
 - **Cover on title card:** the album cover above the song title when the song changes.
-- **Place it on the desktop:** from the tray menu (Edit position…) or the settings page. The screen dims and a frame shows the text box: drag it to move, drag its side handles to change the width; it snaps to the screen's center. Enter or a double click saves, Esc puts it back. Sample text shows when nothing is playing.
+- **Place it on the desktop:** from the tray menu (Edit position…) or the settings page. The screen dims and a frame shows the text box: drag it to move, drag its side handles to change the width; it snaps to the screen's center. Enter or a double click saves, Esc puts it back. Sample text shows when nothing is playing. The bar at the top picks the layout (keys 1–5), a composition's order (O), the extra lines (E) and how many (+ / −); for a composition the frame grows to the shape, and moving or resizing it moves or resizes the whole shape.
 
 ### Style options
 
@@ -84,10 +100,6 @@ Options that apply to the selected style only; each style remembers its own valu
 - **Neon glow:** a soft glow in the text's own colors (gradient, spread and rainbow included); the stronger it gets, the more the inside of the text shifts toward white.
 - **Spread:** how far the glow reaches.
 - **Neon sign flicker:** with the glow on, letters flicker on one by one when a line arrives, like neon tubes warming up, and now and then a letter buzzes.
-- **Scattered layout:** lines sit at a random spot on the screen, slightly tilted. The spot comes from the line's text, so a line never moves while it is visible.
-  - **Copies:** the current line also appears elsewhere on the screen (up to 6). Each copy sits at a random spot at a clearly different angle. Copies are placed with gaps between them, taking their tilted boxes into account, so they never touch each other or the previous/next line; if there is no room, fewer copies appear. Copies are not drawn from scratch: they are stamped, rotated, from the painted main line.
-    - **Mixed styles:** each copy comes in a style different from the main one and from the others (one trembles, one waves, one is typed…). Copies are then drawn one by one, so this costs more.
-  - In the scattered layout each text has its own small window; no screen-sized canvas is kept.
 - **Outline:** a black or white line around the text.
 - **Glitch:** red/blue channel split; now and then horizontal strips slip out of place.
 - **Backdrop:** a soft dark patch behind the text for readability on light wallpapers.
@@ -131,7 +143,7 @@ cargo build --release
 
 ## Presets
 
-At the top of the settings window, **+ Save** stores the current look (style, text, colors, style options…) under a name; click the name to go back to it in one click, × deletes it. The same style can be saved several times with different options (e.g. "Neon wave" and "Scattered wave"). Presets can also be picked from the tray icon menu (right click → Presets); the applied one is checked. Settings unrelated to the look, such as sources, monitor and sync offset, are not part of a preset.
+At the top of the settings window, **+ Save** stores the current look (style, text, colors, style options…) under a name; click the name to go back to it in one click, × deletes it. The same style can be saved several times with different options (e.g. "Neon wave" and "Neon wave in a circle"). Presets can also be picked from the tray icon menu (right click → Presets); the applied one is checked. Settings unrelated to the look, such as sources, monitor and sync offset, are not part of a preset.
 
 ## Settings
 

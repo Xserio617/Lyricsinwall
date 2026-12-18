@@ -352,7 +352,7 @@ impl Look {
             shadow: s.shadow,
             glow: o.glow,
             glow_size: o.glow_size,
-            layered: o.scatter,
+            layered: s.scattered(),
             outline: o.outline,
             outline_color: {
                 let c = o.outline_color;

@@ -39,10 +39,14 @@ pub struct Fx {
     pub scale: f32,
     pub rot: f32,
     pub alpha: f32,
+    /// Bends a block along a circle: 1 / radius (pixels). Positive: the circle's center is
+    /// below the text (the ends go down, like text on top of a ring); negative: above.
+    /// Used on blocks only (not on units).
+    pub bend: f32,
 }
 
 impl Fx {
-    pub const ID: Fx = Fx { dx: 0.0, dy: 0.0, scale: 1.0, rot: 0.0, alpha: 1.0 };
+    pub const ID: Fx = Fx { dx: 0.0, dy: 0.0, scale: 1.0, rot: 0.0, alpha: 1.0, bend: 0.0 };
     pub fn alpha(a: f32) -> Fx {
         Fx { alpha: a, ..Fx::ID }
     }
@@ -141,7 +145,6 @@ type StyleFn = fn(&Ctx, &mut dyn Measure) -> Output;
 /// (id, function). Names and descriptions live in the UI.
 pub const STYLES: &[(&str, StyleFn)] = &[
     ("sade", sade),
-    ("karaoke", karaoke),
     ("titrek", titrek),
     ("daktilo", daktilo),
     ("pop", pop),
@@ -165,13 +168,18 @@ pub fn frame(c: &Ctx, m: &mut dyn Measure) -> Output {
         .map(|(_, f)| *f)
         .unwrap_or(sade);
     let mut out = f(c, m);
-    let scattered = c.s.style_opts().scatter;
+    let scattered = c.s.scattered();
     if !scattered {
         prev_line(c, m, &mut out);
     }
+    if c.s.karaoke {
+        karaoke(c, m, &mut out);
+    }
     neon_sign(c, &mut out);
-    if scattered {
+    if c.s.layout == "scattered" {
         scatter(c, m, &mut out);
+    } else if scattered {
+        compose(c, m, &mut out);
     } else {
         progress_bar(c, m, &mut out);
     }
@@ -527,9 +535,36 @@ fn scatter(c: &Ctx, m: &mut dyn Measure, out: &mut Output) {
         place(c, m, cur, b, &o);
     }
 
+    // Trail: earlier lines stay at their spots, fading; one that would touch a newer line
+    // is left out.
+    let mut trail_boxes = Vec::new();
+    let trail = c.s.trail_len();
+    if let (Some(i), true) = (cur, trail > 0) {
+        out.blocks.retain(|b| b.role != Role::Main || line_of(c, cur, &b.text).is_none_or(|k| k >= i));
+        let t = c.since(i);
+        let mut taken = vec![sc.line_box(m, i)];
+        if c.s.show_next && i + 1 < c.lines.len() {
+            taken.push(sc.line_box(m, i + 1));
+        }
+        for age in 1..=trail + 1 {
+            let Some(k) = i.checked_sub(age) else { break };
+            let a = trail_alpha(c, age, trail, t);
+            let o = sc.line_box(m, k);
+            if a <= 0.003 || taken.iter().any(|x| overlaps(&o, x)) {
+                continue;
+            }
+            taken.push(o);
+            trail_boxes.push(o);
+            let mut b = Block { text: c.text(k), role: Role::Main, x: 0.0, y: 0.0, w: sc.w, align: Align::Center, fx: Fx::alpha(a), units: None };
+            place(c, m, cur, &mut b, &o);
+            out.blocks.push(b);
+        }
+        out.animating |= t < 420.0;
+    }
+
     // Copies: from the main blocks of the current line. Each at its own angle and a
     // random spot, without touching the neighboring lines or each other.
-    let copies = c.s.style_opts().copies as usize;
+    let copies = c.s.copies();
     let Some(i) = cur else { return };
     if copies == 0 {
         return;
@@ -538,6 +573,7 @@ fn scatter(c: &Ctx, m: &mut dyn Measure, out: &mut Output) {
     let key = text_key(&text);
     let main = sc.line_box(m, i);
     let mut taken = vec![main];
+    taken.extend(trail_boxes);
     for k in [i.wrapping_sub(1), i + 1] {
         if k < c.lines.len() {
             taken.push(sc.line_box(m, k));
@@ -546,16 +582,7 @@ fn scatter(c: &Ctx, m: &mut dyn Measure, out: &mut Output) {
     // Main blocks of this line (including the part being typed in Typewriter).
     let of_line = |b: &Block| b.role == Role::Main && line_of(c, cur, &b.text) == Some(i);
     let originals: Vec<Block> = raw.into_iter().filter(|b| of_line(b)).collect();
-    // Mixed styles: the styles other than the main line's and Random, in shuffled order.
-    let copy_styles: Vec<StyleFn> = if c.s.style_opts().copy_styles {
-        let own = STYLES.iter().position(|(id, _)| *id == c.s.style).unwrap_or(0);
-        let own = if STYLES[own].0 == "rastgele" { random_pick(c, i) } else { own };
-        let mut v: Vec<usize> = (0..STYLES.len() - 1).filter(|&k| k != own).collect();
-        v.sort_by_key(|&k| hash(c.seed, key, 900 + k as u64));
-        v.into_iter().map(|k| STYLES[k].1).collect()
-    } else {
-        Vec::new()
-    };
+    let copy_styles = copy_styles(c, i, key);
     // Angles: the range ±(12° + 18°·motion) is cut into equal slices; the main line takes
     // the slice closest to its own angle, the copies take the rest in shuffled order,
     // wobbling a bit within the slice. So every copy is tilted clearly differently.
@@ -585,6 +612,285 @@ fn scatter(c: &Ctx, m: &mut dyn Measure, out: &mut Output) {
             out.blocks.push(b);
         }
     }
+}
+
+/// Karaoke (setting, on top of any style): the current line lights up letter by letter as it
+/// is sung; the letter being sung grows and lifts a little.
+fn karaoke(c: &Ctx, m: &mut dyn Measure, out: &mut Output) {
+    let Some(i) = c.cur() else { return };
+    let full = c.text(i);
+    let t = c.since(i);
+    let span = c.span(i);
+    // Start and length (ms) of every letter of the line: word times spread over the letters.
+    let words = split_units(&full, Split::Words);
+    let starts = c.word_starts(i);
+    let mut times: Vec<(f32, f32)> = Vec::new();
+    for (k, w) in words.iter().enumerate() {
+        let n = w.2.chars().filter(|ch| !ch.is_whitespace()).count().max(1);
+        let ws = starts.get(k).copied().unwrap_or(0.0);
+        let next = starts.get(k + 1).copied().unwrap_or(span);
+        // A long pause after a word is not part of the word.
+        let we = next.min(ws + 140.0 + 95.0 * n as f32).max(ws + 40.0);
+        let d = (we - ws) / n as f32;
+        times.extend((0..n).map(|q| (ws + d * q as f32, d)));
+    }
+    let pop_k = c.s.karaoke_pop;
+    let lift = m.size("A", Role::Main, 1e5, Align::Center).1 * 0.16;
+    let letter = |k: usize| -> Fx {
+        let Some(&(tk, d)) = times.get(k) else { return Fx::ID };
+        let sung = ease_out(clamp01((t - tk + 30.0) / (d + 60.0)));
+        let x = (t - tk - d * 0.5) / (d * 0.9 + 80.0);
+        let pop = (-x * x).exp() * pop_k;
+        Fx { dy: -pop * lift, scale: 1.0 + 0.32 * pop, alpha: 0.36 + 0.64 * sung, ..Fx::ID }
+    };
+    for b in &mut out.blocks {
+        if b.role != Role::Main || !full.starts_with(b.text.trim_end_matches(['▍', '\u{2007}'])) || line_of(c, Some(i), &b.text) != Some(i) {
+            continue;
+        }
+        let chars = split_units(&b.text, Split::Chars);
+        let own: Vec<Fx> = match &b.units {
+            Some((Split::Chars, u)) => u.clone(),
+            Some((Split::Words, u)) => {
+                let ws = split_units(&b.text, Split::Words);
+                chars
+                    .iter()
+                    .map(|ch| ws.iter().position(|w| ch.0 >= w.0 && ch.0 < w.0 + w.1).and_then(|k| u.get(k).copied()).unwrap_or(Fx::ID))
+                    .collect()
+            }
+            None => vec![Fx::ID; chars.len()],
+        };
+        let fx = own
+            .iter()
+            .enumerate()
+            .map(|(k, o)| {
+                let l = letter(k);
+                Fx { dy: o.dy + l.dy, scale: o.scale * l.scale, alpha: o.alpha * l.alpha, ..*o }
+            })
+            .collect();
+        b.units = Some((Split::Chars, fx));
+    }
+    out.animating |= t < span + 600.0;
+}
+
+/// Composition layouts (setting `layout`), in the position editor's order.
+pub const LAYOUTS: [&str; 5] = ["normal", "scattered", "rings", "cascade", "circle"];
+
+/// A spot of a composition: center, angle (degrees), bend (1 / radius, see `Fx::bend`) and
+/// the longest text it takes (longer text is made smaller or wrapped).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slot {
+    pub cx: f32,
+    pub cy: f32,
+    pub deg: f32,
+    pub bend: f32,
+    pub maxw: f32,
+}
+
+/// The spots of a composition centered at (cx, cy) and `w` wide, for lines `lh` high, on a
+/// work area `ah` high (which limits the circle). Empty for "normal".
+pub fn layout_slots(layout: &str, (cx, cy): (f32, f32), w: f32, lh: f32, ah: f32) -> Vec<Slot> {
+    match layout {
+        // Nested arcs: rings around a center below, the outer one first; each arc is a
+        // little off the middle, the other way from the one before.
+        "rings" => {
+            let n = 5;
+            let gap = lh * 1.25;
+            let r_out = (w * 0.55).max(n as f32 * gap * 1.3);
+            let r_in = r_out - (n - 1) as f32 * gap;
+            let c = (cx, cy + (r_out + r_in) / 2.0);
+            let off = [-7.0f32, 5.0, -3.0, 8.0, -5.0];
+            (0..n)
+                .map(|j| {
+                    let r = r_out - j as f32 * gap;
+                    let th = (-90.0 + off[j]).to_radians();
+                    Slot { cx: c.0 + r * th.cos(), cy: c.1 + r * th.sin(), deg: off[j], bend: 1.0 / r, maxw: r * 1.45 }
+                })
+                .collect()
+        }
+        // Cascade: a stair of lines rising to the right on the left, a stair of lines falling
+        // to the right on the right, and a smile at the bottom in the middle.
+        "cascade" => {
+            let h = (w * 0.36).max(lh * 6.0);
+            let (l, t) = (cx - w / 2.0, cy - h / 2.0);
+            // (x, y as fractions of the box, angle); in reading order: left and right in turn.
+            let spots = [(0.15, 0.17, -18.0), (0.80, 0.05, 5.0), (0.21, 0.44, -20.0), (0.82, 0.29, 3.0), (0.25, 0.71, -9.0), (0.79, 0.62, 15.0)];
+            let mut v: Vec<Slot> = spots.iter().map(|&(x, y, d)| Slot { cx: l + w * x, cy: t + h * y, deg: d, bend: 0.0, maxw: w * 0.3 }).collect();
+            v.push(Slot { cx: l + w * 0.5, cy: t + h * 0.97, deg: 0.0, bend: -1.0 / (w * 0.54), maxw: w * 0.42 });
+            v
+        }
+        // Circle: six arcs around a ring; the lower ones are turned to stay readable.
+        "circle" => {
+            let r = (w * 0.5).min((ah - 3.0 * lh) * 0.5).max(lh * 2.5);
+            (0..6)
+                .map(|j| {
+                    let th = (-90.0 + 60.0 * j as f32).to_radians();
+                    let mut deg = th.to_degrees() + 90.0;
+                    if deg > 180.0 {
+                        deg -= 360.0;
+                    }
+                    let mut bend = 1.0 / r;
+                    if deg > 90.5 {
+                        deg -= 180.0;
+                        bend = -bend;
+                    } else if deg < -90.5 {
+                        deg += 180.0;
+                        bend = -bend;
+                    }
+                    Slot { cx: cx + r * th.cos(), cy: cy + r * th.sin(), deg, bend, maxw: std::f32::consts::TAU * r / 6.0 * 0.86 }
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// How far a composition reaches from its center: (left, top, right, bottom) offsets
+/// (left and top negative). Texts are taken at about two thirds of their longest.
+pub fn layout_extent(slots: &[Slot], (cx, cy): (f32, f32), lh: f32) -> (f32, f32, f32, f32) {
+    let mut e = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for s in slots {
+        let half = s.maxw * 0.36;
+        let (sn, cs) = s.deg.to_radians().sin_cos();
+        let sag = if s.bend != 0.0 { (1.0 - (half * s.bend.abs()).min(std::f32::consts::PI).cos()) / s.bend.abs() } else { 0.0 };
+        for (u, v) in [(-half, -lh / 2.0), (half, -lh / 2.0), (-half, lh / 2.0 + sag), (half, lh / 2.0 + sag), (-half, lh / 2.0 - sag), (half, -lh / 2.0 - sag)] {
+            let (x, y) = (s.cx - cx + u * cs - v * sn, s.cy - cy + u * sn + v * cs);
+            e = (e.0.min(x), e.1.min(y), e.2.max(x), e.3.max(y));
+        }
+    }
+    e
+}
+
+/// Spot (index) of line `k` in a composition of `n` spots.
+fn slot_of(c: &Ctx, k: usize, n: usize) -> usize {
+    if c.s.layout_order != "shuffle" || n < 3 {
+        return k % n;
+    }
+    // Shuffled: every round of n lines uses every spot once, in its own order; a round
+    // never starts where the one before ended.
+    let perm = |round: usize| {
+        let mut v: Vec<usize> = (0..n).collect();
+        v.sort_by_key(|&j| hash(c.seed, round as u64, 0x5107 + j as u64));
+        v
+    };
+    let (round, pos) = (k / n, k % n);
+    let mut p = perm(round);
+    if round > 0 && p[0] == perm(round - 1)[n - 1] {
+        p.swap(0, 1);
+    }
+    p[pos]
+}
+
+/// Opacity of a line `age` lines old while the trail is on: the current line is 1, the
+/// oldest kept line is faintest, one older is gone. Eases over the first 400 ms of a line.
+fn trail_alpha(c: &Ctx, age: usize, trail: usize, t: f32) -> f32 {
+    let f = |a: usize| if a == 0 { 1.0 } else if a > trail { 0.0 } else { 0.55 * (1.0 - (a - 1) as f32 / trail as f32 * 0.7) };
+    let p = ease_out(clamp01(t / 400.0));
+    let _ = c;
+    f(age.saturating_sub(1)) + (f(age) - f(age.saturating_sub(1))) * p
+}
+
+/// Composition layout: every line takes a spot of the composition (`layout_slots`) in the
+/// text area; earlier lines can stay in theirs as a trail, or copies of the current line
+/// fill the free spots.
+fn compose(c: &Ctx, m: &mut dyn Measure, out: &mut Output) {
+    let lh = m.size("Ag", Role::Main, 1e5, Align::Center).1;
+    let (x, w, cy) = c.anchor();
+    let (_, ay, _, ah) = c.area;
+    let mut center = (x + w / 2.0, cy);
+    let probe = layout_slots(&c.s.layout, center, w, lh, ah);
+    let n = probe.len();
+    if n == 0 {
+        return;
+    }
+    // Keep the whole composition on screen.
+    let e = layout_extent(&probe, center, lh);
+    let margin = c.px(16.0);
+    center.1 = center.1.max(ay + margin - e.1).min(ay + ah - margin - e.3);
+    let slots = layout_slots(&c.s.layout, center, w, lh, ah);
+    let cur = c.cur();
+    let trail = c.s.trail_len().min(n - 2);
+    // Copies, with the spot each takes: made below, placed after the lines.
+    let mut copies: Vec<(Block, Slot)> = Vec::new();
+    if let (Some(i), true) = (cur, c.s.copies() > 0) {
+        let mut used = vec![slot_of(c, i, n)];
+        if c.s.show_next && i + 1 < c.lines.len() {
+            used.push(slot_of(c, i + 1, n));
+        }
+        let key = text_key(&c.text(i));
+        let styles = copy_styles(c, i, key);
+        let originals: Vec<Block> = out.blocks.iter().filter(|b| b.role == Role::Main && line_of(c, cur, &b.text) == Some(i)).cloned().collect();
+        // The free spots, going on around the shape from the current line's spot.
+        let free = (1..n).map(|d| (used[0] + d) % n).filter(|j| !used.contains(j)).take(c.s.copies());
+        for (k, j) in free.enumerate() {
+            let own: Vec<Block> = if styles.is_empty() {
+                originals.clone()
+            } else {
+                let styled = styles[k % styles.len()](c, m);
+                out.animating |= styled.animating;
+                styled.blocks.into_iter().filter(|b| b.role == Role::Main && line_of(c, cur, &b.text) == Some(i)).collect()
+            };
+            copies.extend(own.into_iter().map(|b| (b, slots[j])));
+        }
+    }
+    if let (Some(i), true) = (cur, trail > 0) {
+        // The trail takes over the earlier lines: the style's own fade-outs go.
+        out.blocks.retain(|b| b.role != Role::Main || line_of(c, cur, &b.text).is_none_or(|k| k >= i));
+        let t = c.since(i);
+        let main_a = out.blocks.iter().find(|b| b.role == Role::Main && line_of(c, cur, &b.text) == Some(i)).map_or(1.0, |b| b.fx.alpha);
+        let mut used: Vec<usize> = vec![slot_of(c, i, n)];
+        if c.s.show_next && i + 1 < c.lines.len() {
+            used.push(slot_of(c, i + 1, n));
+        }
+        for age in 1..=trail + 1 {
+            let Some(k) = i.checked_sub(age) else { break };
+            let a = trail_alpha(c, age, trail, t);
+            let slot = slot_of(c, k, n);
+            if a <= 0.003 || used.contains(&slot) {
+                continue;
+            }
+            used.push(slot);
+            let text = c.text(k);
+            out.blocks.push(Block { text, role: Role::Main, x: 0.0, y: 0.0, w, align: Align::Center, fx: Fx::alpha(a * main_a.max(0.6)), units: None });
+        }
+        out.animating |= t < 420.0;
+    }
+    for b in &mut out.blocks {
+        let k = line_of(c, cur, &b.text).unwrap_or(0);
+        let s = slots[slot_of(c, k, n)];
+        fit(c, m, cur, b, &s);
+    }
+    for (mut b, s) in copies {
+        fit(c, m, cur, &mut b, &s);
+        out.blocks.push(b);
+    }
+}
+
+/// Puts a block into a composition spot: smaller (and if need be wrapped) when the line is
+/// longer than the spot takes, bent and turned with it.
+fn fit(c: &Ctx, m: &mut dyn Measure, cur: Option<usize>, b: &mut Block, s: &Slot) {
+    let full = line_of(c, cur, &b.text).map(|k| c.text(k)).unwrap_or_else(|| b.text.clone());
+    let maxw = if b.role == Role::Main { s.maxw } else { s.maxw * 1.4 };
+    b.w = maxw / 0.62;
+    b.align = Align::Center;
+    let (tw, th) = m.size(&full, b.role, b.w, Align::Center);
+    let k = (maxw / tw.max(1.0)).min(1.0);
+    b.fx.scale *= k;
+    b.fx.bend = s.bend * k;
+    let o = Obb { cx: s.cx, cy: s.cy, hw: tw * k / 2.0, hh: th * k / 2.0, deg: s.deg };
+    place(c, m, cur, b, &o);
+}
+
+/// Mixed styles for the copies of line `i`: the styles other than the main line's and
+/// Random, in shuffled order (empty when the copies keep the main line's style).
+fn copy_styles(c: &Ctx, i: usize, key: u64) -> Vec<StyleFn> {
+    if !c.s.copy_styles {
+        return Vec::new();
+    }
+    let own = STYLES.iter().position(|(id, _)| *id == c.s.style).unwrap_or(0);
+    let own = if STYLES[own].0 == "rastgele" { random_pick(c, i) } else { own };
+    let mut v: Vec<usize> = (0..STYLES.len() - 1).filter(|&k| k != own).collect();
+    v.sort_by_key(|&k| hash(c.seed, key, 900 + k as u64));
+    v.into_iter().map(|k| STYLES[k].1).collect()
 }
 
 /// Line a block belongs to: the one near the current line whose text matches. In styles that
@@ -863,32 +1169,6 @@ fn sade(c: &Ctx, m: &mut dyn Measure) -> Output {
     Output { blocks, animating: fading || t < 400.0, shapes: Vec::new() }
 }
 
-/// Karaoke: words light up as they are sung, and the sung word lifts slightly.
-fn karaoke(c: &Ctx, m: &mut dyn Measure) -> Output {
-    let Some(i) = c.cur() else { return intro(c, m) };
-    let mut blocks = Vec::new();
-    let t = c.since(i);
-    let starts = c.word_starts(i);
-    let span = c.span(i);
-    let n = starts.len();
-    let units: Vec<Fx> = (0..n)
-        .map(|k| {
-            let end = starts.get(k + 1).copied().unwrap_or(span);
-            let p = clamp01((t - starts[k]) / (end - starts[k]).max(1.0));
-            let lift = if p > 0.0 && p < 1.0 { (p * std::f32::consts::PI).sin() } else { 0.0 };
-            Fx {
-                dy: -lift * c.px(3.0) * (0.4 + c.motion()),
-                alpha: 0.32 + 0.68 * ease_out(p * 1.6),
-                ..Fx::ID
-            }
-        })
-        .collect();
-    let fading = fade_prev(c, m, i, 140.0, -c.px(4.0), &mut blocks);
-    let a = ease_out((t - 100.0) / 200.0);
-    main_and_next(c, m, i, Fx::alpha(a), Some((Split::Words, units)), &mut blocks);
-    Output { blocks, animating: fading || t < span + 400.0, shapes: Vec::new() }
-}
-
 /// Jitter: letters tremble all the time; the jolt is strong when the line arrives, then settles.
 fn titrek(c: &Ctx, m: &mut dyn Measure) -> Output {
     let Some(i) = c.cur() else { return intro(c, m) };
@@ -1163,6 +1443,7 @@ fn patlama(c: &Ctx, m: &mut dyn Measure) -> Output {
             rot: (rnd(seed, k, 53) - 0.5) * 540.0 * p * c.motion(),
             scale: 1.0 + 0.4 * q,
             alpha: 1.0 - p.powf(1.5),
+            bend: 0.0,
         }
     }, &mut blocks);
     let stagger = (260.0 / n.max(1) as f32).min(18.0);
@@ -1229,10 +1510,54 @@ mod tests {
     }
 
     #[test]
+    fn layouts_trail_and_karaoke_are_consistent() {
+        // Lines with different first letters (a typed start must match one line only).
+        let names = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India", "Juliet", "Kilo", "Lima", "Mike", "November"];
+        let l: Vec<Line> = names.iter().enumerate().map(|(k, n)| Line { time_ms: 1000 + 2500 * k as i64, text: format!("{n} goes the line"), ..Default::default() }).collect();
+        for layout in LAYOUTS {
+            for order in ["sequence", "shuffle"] {
+                for (id, _) in STYLES {
+                    for extra in ["trail", "copies"] {
+                    let s = Settings { style: id.to_string(), layout: layout.into(), layout_order: order.into(), extra: extra.into(), extra_count: 3, karaoke: true, ..Settings::default() };
+                    for ms in [500, 1000, 1200, 9000, 21_300, 33_000, 40_000] {
+                        let c = Ctx { lines: &l, song_ms: ms, wall: 0.5, seed: 9, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default(), progress: None, has_cover: false };
+                        let out = frame(&c, &mut Fake);
+                        for b in &out.blocks {
+                            assert!(b.fx.alpha.is_finite() && b.x.is_finite() && b.y.is_finite() && b.fx.bend.is_finite(), "{layout} {id}");
+                            if let Some((split, fx)) = &b.units {
+                                assert_eq!(fx.len(), split_units(&b.text, *split).len(), "{layout} {id} @ {ms}");
+                            }
+                        }
+                        // Visible lines never share a spot of the composition.
+                        let n = layout_slots(layout, (0.0, 0.0), 1000.0, 40.0, 1040.0).len();
+                        if n > 0 && extra == "trail" && ms >= 21_300 {
+                            // (A style may draw one line in several blocks.)
+                            let mut ks: Vec<usize> = out.blocks.iter().filter(|b| b.role == Role::Main && b.fx.alpha > 0.01).filter_map(|b| line_of(&c, c.cur(), &b.text)).collect();
+                            ks.sort();
+                            ks.dedup();
+                            let mut spots: Vec<usize> = ks.iter().map(|&k| slot_of(&c, k, n)).collect();
+                            let all = spots.len();
+                            spots.sort();
+                            spots.dedup();
+                            assert_eq!(spots.len(), all, "{layout} {order} {id} @ {ms}");
+                        }
+                        // Copies fill free spots of the composition.
+                        if n > 0 && extra == "copies" && ms >= 9000 {
+                            let i = c.cur().unwrap();
+                            let copies = out.blocks.iter().filter(|b| b.role == Role::Main && b.fx.alpha > 0.01 && line_of(&c, c.cur(), &b.text) == Some(i)).count();
+                            assert!(copies >= 2, "{layout} {id} @ {ms}: {copies}");
+                        }
+                    }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scatter_is_deterministic_and_on_screen() {
         let l = lines();
-        let mut s = Settings { style: "sade".into(), ..Settings::default() };
-        s.style_opts.insert("sade".into(), crate::settings::StyleOpts { scatter: true, ..Default::default() });
+        let s = Settings { style: "sade".into(), layout: "scattered".into(), ..Settings::default() };
         let mk = |ms| {
             let c = Ctx { lines: &l, song_ms: ms, wall: 0.0, seed: 42, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default(), progress: None, has_cover: false };
             frame(&c, &mut Fake).blocks.last().map(|b| (b.x, b.y)).unwrap()
@@ -1245,10 +1570,9 @@ mod tests {
     #[test]
     fn scatter_copies_never_overlap() {
         let l: Vec<Line> = (0..10).map(|k| Line { time_ms: 1000 + k * 2000, text: format!("this is a test line {k}"), ..Default::default() }).collect();
-        let mut s = Settings { style: "sade".into(), show_next: true, ..Settings::default() };
-        s.style_opts.insert("sade".into(), crate::settings::StyleOpts { scatter: true, copies: 6, ..Default::default() });
+        let mut s = Settings { style: "sade".into(), show_next: true, layout: "scattered".into(), extra: "copies".into(), extra_count: 6, ..Settings::default() };
         for (ms, mixed) in [1500, 3100, 3500, 9000, 15000].into_iter().flat_map(|ms| [(ms, false), (ms, true)]) {
-            s.style_opts.get_mut("sade").unwrap().copy_styles = mixed;
+            s.copy_styles = mixed;
             let c = Ctx { lines: &l, song_ms: ms, wall: 0.0, seed: 3, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default(), progress: None, has_cover: false };
             let out = frame(&c, &mut Fake);
             let i = c.cur().unwrap();
@@ -1292,8 +1616,7 @@ mod tests {
     #[test]
     fn typewriter_does_not_jump_when_scattered() {
         let l = lines();
-        let mut s = Settings { style: "daktilo".into(), ..Settings::default() };
-        s.style_opts.insert("daktilo".into(), crate::settings::StyleOpts { scatter: true, copies: 3, ..Default::default() });
+        let s = Settings { style: "daktilo".into(), layout: "scattered".into(), extra: "copies".into(), extra_count: 3, ..Settings::default() };
         let at = |ms| {
             let c = Ctx { lines: &l, song_ms: ms, wall: 0.0, seed: 5, s: &s, area: (0.0, 0.0, 1920.0, 1040.0), scale: 1.0, card: None, audio: Audio::default(), progress: None, has_cover: false };
             let out = frame(&c, &mut Fake);

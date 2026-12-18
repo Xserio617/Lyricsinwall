@@ -108,6 +108,9 @@ fn main() -> windows::core::Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--snapshot") {
         return snapshot::run(args.get(i + 1).map(String::as_str).unwrap_or("snapshots"));
     }
+    if let Some(i) = args.iter().position(|a| a == "--snapshot-editor") {
+        return snapshot::run_editor(args.get(i + 1).map(String::as_str).unwrap_or("snapshots"));
+    }
     if let Some(i) = args.iter().position(|a| a == "--snapshot-wall") {
         return snapshot::run_on_wallpaper(args.get(i + 1).map(String::as_str).unwrap_or("snapshots"));
     }
@@ -358,7 +361,7 @@ fn tick(app: &mut App) -> Option<(HWND, String)> {
             Some(t) if app.settings.title_card && age < styles::CARD_SECS => Some((t.title.clone(), t.artist.clone(), age)),
             _ => None,
         };
-        let song_ms = if sample { 6_500 } else { st.now_ms() + app.settings.offset_for(&key) };
+        let song_ms = if sample { 1_000 + 3_000 * 5 + 1_500 } else { st.now_ms() + app.settings.offset_for(&key) };
         (lines, song_ms, h.finish(), card, st.playing || editing, st.cover.clone(), st.progress())
     };
     let editing = editor::is_open();
@@ -686,11 +689,17 @@ fn open_settings() {
 }
 
 fn sample_lines() -> Arc<Vec<Line>> {
-    Arc::new(vec![
-        Line { time_ms: 1_000, text: "The line before shows up here".into(), ..Default::default() },
-        Line { time_ms: 5_000, text: "Your lyrics will be right here".into(), ..Default::default() },
-        Line { time_ms: 9_000, text: "with the next line below".into(), ..Default::default() },
-    ])
+    let texts = [
+        "Earlier lines can stay",
+        "as a trail of the song",
+        "fading out one by one",
+        "Every line takes a spot",
+        "The line before shows up here",
+        "Your lyrics will be right here",
+        "with the next line below",
+        "and the rest after it",
+    ];
+    Arc::new(texts.iter().enumerate().map(|(k, t)| Line { time_ms: 1_000 + 3_000 * k as i64, text: (*t).into(), ..Default::default() }).collect())
 }
 
 /// Opens the on-screen position editor over the lyrics screen.
@@ -706,7 +715,16 @@ fn open_editor() {
             size: s.size as f32,
             show_next: s.show_next,
             show_prev: s.show_prev,
-            pos: (s.anchor_x, s.anchor_y, s.width),
+            pos: editor::Pos {
+                x: s.anchor_x,
+                y: s.anchor_y,
+                w: s.width,
+                layout: styles::LAYOUTS.iter().position(|l| *l == s.layout).unwrap_or(0),
+                shuffle: s.layout_order == "shuffle",
+                extra: editor::EXTRAS.iter().position(|e| *e == s.extra).unwrap_or(0),
+                count: s.extra_count,
+            },
+            hidden: false,
         })
     });
     let Some(o) = opts else { return };
@@ -720,14 +738,18 @@ fn open_editor() {
 }
 
 /// From the editor: the text box moved (`finished` when it closes).
-fn set_position((x, y, w): editor::Pos, finished: bool) {
+fn set_position(p: editor::Pos, finished: bool) {
     let msg = APP.with(|a| {
         let Ok(mut g) = a.try_borrow_mut() else { return None };
         let app = g.as_mut()?;
         let mut new = app.settings.clone();
-        new.anchor_x = x;
-        new.anchor_y = y;
-        new.width = w;
+        new.anchor_x = p.x;
+        new.anchor_y = p.y;
+        new.width = p.w;
+        new.layout = styles::LAYOUTS[p.layout.min(styles::LAYOUTS.len() - 1)].into();
+        new.layout_order = if p.shuffle { "shuffle" } else { "sequence" }.into();
+        new.extra = editor::EXTRAS[p.extra.min(editor::EXTRAS.len() - 1)].into();
+        new.extra_count = p.count;
         apply_settings(app, new.sanitized());
         tick(app);
         if !finished {

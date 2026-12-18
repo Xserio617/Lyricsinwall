@@ -55,6 +55,27 @@ pub struct Settings {
     pub curve: f32,
     /// Show the previous line above the current one.
     pub show_prev: bool,
+    /// Where the lines go: "normal" (the style's own layout) | "scattered" (each line at a
+    /// random spot of its own) | "rings" (nested arcs) | "cascade" (two stairs of tilted lines
+    /// over a smile) | "circle" (arcs around a circle). The compositions are placed in the
+    /// text area (the position editor's frame).
+    pub layout: String,
+    /// Which spot of a composition each line takes: "sequence" (in order) | "shuffle".
+    pub layout_order: String,
+    /// More text than the current line (not in the normal layout): "none" | "trail" (earlier
+    /// lines stay, fading) | "copies" (the current line again at other spots).
+    pub extra: String,
+    /// How many earlier lines or copies (1–6).
+    pub extra_count: u8,
+    /// Each copy comes in a different style.
+    pub copy_styles: bool,
+    /// Old versions: trail length (now `extra`); read only.
+    #[serde(skip_serializing)]
+    pub trail: u8,
+    /// Karaoke: the line lights up letter by letter as it is sung, on top of any style.
+    pub karaoke: bool,
+    /// How much the letter being sung stands out (0–1).
+    pub karaoke_pop: f32,
     /// Thin line under the lyrics showing how far the song has got.
     pub progress_bar: bool,
     /// Album cover on the title card.
@@ -119,11 +140,13 @@ pub struct StyleOpts {
     pub glow: f32,
     /// Glow spread (0–1, relative to the text size).
     pub glow_size: f32,
-    /// Scattered layout: each line at a random spot on the screen.
+    /// Old versions: scattered layout for this style (now `Settings::layout`); read only.
+    #[serde(skip_serializing)]
     pub scatter: bool,
-    /// In the scattered layout, copies of the current line elsewhere on the screen (0–6).
+    /// Old versions: copies (now `Settings::extra`); read only.
+    #[serde(skip_serializing)]
     pub copies: u8,
-    /// Each copy comes in a different style.
+    #[serde(skip_serializing)]
     pub copy_styles: bool,
     /// Outline thickness (0 = off).
     pub outline: f32,
@@ -180,6 +203,14 @@ impl Default for Settings {
             panel: "none".into(),
             curve: 0.0,
             show_prev: false,
+            layout: "normal".into(),
+            layout_order: "sequence".into(),
+            extra: "none".into(),
+            extra_count: 3,
+            copy_styles: false,
+            trail: 0,
+            karaoke: false,
+            karaoke_pop: 0.5,
             progress_bar: false,
             cover_card: true,
             main_alpha: 0.9,
@@ -248,8 +279,36 @@ impl Settings {
             self.style = "sade".into();
             self.style_opts.entry("sade".into()).or_default().scatter = true;
         }
+        // Karaoke used to be a style; now it is a setting on top of any style.
+        if self.style == "karaoke" {
+            self.style = "sade".into();
+            self.karaoke = true;
+            if let Some(o) = self.style_opts.remove("karaoke") {
+                self.style_opts.entry("sade".into()).or_insert(o);
+            }
+        }
         if !crate::styles::is_known(&self.style) {
             self.style = "sade".into();
+        }
+        // Old versions: scattered layout and copies were style options, the trail a number of
+        // its own. Now one layout and one kind of extra text (copies win over the trail).
+        let o = self.style_opts();
+        if o.scatter && self.layout == "normal" {
+            self.layout = "scattered".into();
+        }
+        if self.extra == "none" {
+            if o.scatter && o.copies > 0 {
+                self.extra = "copies".into();
+                self.extra_count = o.copies;
+                self.copy_styles = o.copy_styles;
+            } else if self.trail > 0 {
+                self.extra = "trail".into();
+                self.extra_count = self.trail;
+            }
+        }
+        self.trail = 0;
+        for o in self.style_opts.values_mut() {
+            (o.scatter, o.copies, o.copy_styles) = (false, 0, false);
         }
         self.motion = self.motion.clamp(0.0, 1.0);
         self.font_weight = self.font_weight.clamp(100, 900);
@@ -281,6 +340,11 @@ impl Settings {
         pick(&mut self.panel, &["none", "glass", "frost", "smoke"]);
         self.theme_blur = self.theme_blur.clamp(0.0, 1.0);
         self.curve = self.curve.clamp(-1.0, 1.0);
+        pick(&mut self.layout, &crate::styles::LAYOUTS);
+        pick(&mut self.layout_order, &["sequence", "shuffle"]);
+        pick(&mut self.extra, &["none", "trail", "copies"]);
+        self.extra_count = self.extra_count.clamp(1, 6);
+        self.karaoke_pop = self.karaoke_pop.clamp(0.0, 1.0);
         pick(&mut self.paused, &["kalsin", "solsun", "gizlensin"]);
         pick(&mut self.font_mode, &["tek", "secili", "rastgele"]);
         pick(&mut self.font_unit, &["satir", "kelime"]);
@@ -295,7 +359,6 @@ impl Settings {
         for o in self.style_opts.values_mut() {
             o.glow = o.glow.clamp(0.0, 1.0);
             o.glow_size = o.glow_size.clamp(0.0, 1.0);
-            o.copies = o.copies.min(6);
             for v in [&mut o.outline, &mut o.glitch, &mut o.backdrop, &mut o.react, &mut o.desk_thresh, &mut o.desk_power] {
                 *v = v.clamp(0.0, 1.0);
             }
@@ -390,6 +453,22 @@ impl Settings {
         self.style_opts.get(&self.style).copied().unwrap_or_default()
     }
 
+    /// Whether the lines are laid out over the screen (scattered or in a composition),
+    /// each in its own small window.
+    pub fn scattered(&self) -> bool {
+        self.layout != "normal"
+    }
+
+    /// How many earlier lines stay on screen (0 = no trail).
+    pub fn trail_len(&self) -> usize {
+        if self.extra == "trail" && self.scattered() { self.extra_count as usize } else { 0 }
+    }
+
+    /// How many copies of the current line (0 = none).
+    pub fn copies(&self) -> usize {
+        if self.extra == "copies" && self.scattered() { self.extra_count as usize } else { 0 }
+    }
+
 }
 
 fn parse_hex(s: &str) -> Option<[f32; 3]> {
@@ -420,7 +499,15 @@ mod tests {
         let old: Settings = serde_json::from_str(r##"{"style": "daginik"}"##).unwrap();
         let old = old.sanitized();
         assert_eq!(old.style, "sade");
-        assert!(old.style_opts().scatter);
+        assert_eq!(old.layout, "scattered");
+        // Old scattered copies and trail move into the layout and `extra`.
+        let old: Settings = serde_json::from_str(r##"{"style": "dalga", "trail": 2, "style_opts": {"dalga": {"scatter": true, "copies": 4}}}"##).unwrap();
+        let old = old.sanitized();
+        assert_eq!((old.layout.as_str(), old.extra.as_str(), old.extra_count), ("scattered", "copies", 4));
+        let old: Settings = serde_json::from_str(r##"{"layout": "rings", "trail": 2}"##).unwrap();
+        let old = old.sanitized();
+        assert_eq!((old.extra.as_str(), old.extra_count, old.trail_len()), ("trail", 2, 2));
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"scatter\""));
         // The old single color setting moves into the palette.
         let old: Settings = serde_json::from_str(r##"{"color": "#F2E6CF"}"##).unwrap();
         assert_eq!(old.sanitized().colors, ["#f2e6cf"]);
@@ -438,7 +525,7 @@ mod tests {
         let neon = a.to_preset("Neon dalga");
         // The same style a second time, with other options.
         let mut b = a.clone();
-        b.style_opts.insert("dalga".into(), StyleOpts { scatter: true, copies: 3, ..Default::default() });
+        (b.layout, b.extra, b.extra_count) = ("scattered".into(), "copies".into(), 3);
         let scattered = b.to_preset("Scattered wave");
 
         let mut now = Settings { offset_ms: 900, src_browser: false, ..Settings::default() };
@@ -448,14 +535,14 @@ mod tests {
         let x = now.with_preset(&now.presets[0]);
         assert_eq!(x.style, "dalga");
         assert_eq!(x.style_opts().glow, 0.7);
-        assert!(!x.style_opts().scatter);
+        assert_eq!(x.layout, "normal");
         // Computer-specific settings and the preset list are kept.
         assert_eq!(x.offset_ms, 900);
         assert!(!x.src_browser);
         assert_eq!(x.presets.len(), 2);
         assert_eq!(x.active_preset(), Some(0));
         let y = x.with_preset(&x.presets[1]);
-        assert_eq!(y.style_opts().copies, 3);
+        assert_eq!((y.layout.as_str(), y.copies()), ("scattered", 3));
         assert_eq!(y.active_preset(), Some(1));
     }
 }

@@ -107,6 +107,8 @@ pub struct Settings {
     pub paused: String,
     /// Hide the lyrics while a fullscreen app (game, film) is in front.
     pub hide_fullscreen: bool,
+    /// Game mode: show the lyrics above a game (see `game`).
+    pub game_mode: bool,
     /// Screen the lyrics show on: 0 = primary, 1.. = the others in order.
     pub monitor: u8,
     /// Title and artist for a few seconds when the song changes.
@@ -118,19 +120,31 @@ pub struct Settings {
     /// Saved presets: the whole look (style, text, colors, style options…), restored in one
     /// click. The same style can be saved several times with different options.
     pub presets: Vec<Preset>,
+    /// While an artist's preset is on: the user's own look, to go back to afterwards.
+    pub base_look: Option<serde_json::Value>,
+    /// Music shortcuts, and their keys ("Ctrl+Alt+Right"; empty = none).
+    pub hotkeys: bool,
+    pub hk_play: String,
+    pub hk_next: String,
+    pub hk_prev: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preset {
     pub name: String,
+    /// Artists this preset comes on for by itself; `EVERYONE` = all others.
+    pub artists: Vec<String>,
     /// Part of the settings (a JSON object); applied on top of the current settings.
     pub data: serde_json::Value,
 }
 
+/// In `Preset::artists`: every artist without a preset of their own.
+pub const EVERYONE: &str = "*";
+
 /// Settings presets leave out: unrelated to the look, or tied to the computer or the song.
-pub const PRESET_SKIP: [&str; 9] =
-    ["presets", "song_offsets", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "monitor", "hide_fullscreen", "offset_ms"];
+pub const PRESET_SKIP: [&str; 15] =
+    ["base_look", "hotkeys", "hk_play", "hk_next", "hk_prev", "presets", "song_offsets", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "monitor", "hide_fullscreen", "game_mode", "offset_ms"];
 
 /// Options that apply to one style only. Each style keeps its own copy.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -162,19 +176,17 @@ pub struct StyleOpts {
     pub react: f32,
     /// All lyrics shake on beats.
     pub shake: bool,
-    /// The wallpaper shakes when the music gets really loud.
+    /// The wallpaper zooms in on loud beats (it used to shake, hence the name).
     pub shake_wall: bool,
-    /// The desktop icons shake when the music gets really loud.
-    pub shake_icons: bool,
-    /// Desktop shake threshold: 0 = often, 1 = only at the loudest moments.
+    /// Wallpaper zoom threshold: 0 = often, 1 = only at the loudest moments.
     pub desk_thresh: f32,
-    /// Desktop shake strength.
+    /// Wallpaper zoom strength.
     pub desk_power: f32,
 }
 
 impl Default for StyleOpts {
     fn default() -> Self {
-        Self { glow: 0.0, glow_size: 0.5, scatter: false, copies: 0, copy_styles: false, outline: 0.0, outline_color: 0, neon_sign: false, glitch: 0.0, backdrop: 0.0, react: 0.0, shake: false, shake_wall: false, shake_icons: false, desk_thresh: 0.5, desk_power: 0.5 }
+        Self { glow: 0.0, glow_size: 0.5, scatter: false, copies: 0, copy_styles: false, outline: 0.0, outline_color: 0, neon_sign: false, glitch: 0.0, backdrop: 0.0, react: 0.0, shake: false, shake_wall: false, desk_thresh: 0.5, desk_power: 0.5 }
     }
 }
 
@@ -228,10 +240,16 @@ impl Default for Settings {
             song_offsets: BTreeMap::new(),
             paused: "solsun".into(),
             hide_fullscreen: true,
+            game_mode: false,
             monitor: 0,
             title_card: true,
             gap_dots: true,
             presets: Vec::new(),
+            base_look: None,
+            hotkeys: true,
+            hk_play: "Ctrl+Alt+Space".into(),
+            hk_next: "Ctrl+Alt+Right".into(),
+            hk_prev: "Ctrl+Alt+Left".into(),
             style_opts: BTreeMap::new(),
         }
     }
@@ -380,6 +398,15 @@ impl Settings {
         self.monitor = self.monitor.min(8);
         // Presets: non-empty, unique names, at most 40.
         let mut seen = std::collections::HashSet::new();
+        let mut taken = std::collections::HashSet::new();
+        for k in [&mut self.hk_play, &mut self.hk_next, &mut self.hk_prev] {
+            if crate::hotkeys::parse(k).is_none() {
+                k.clear();
+            }
+        }
+        if !self.base_look.as_ref().is_none_or(|b| b.is_object()) {
+            self.base_look = None;
+        }
         self.presets.retain_mut(|p| {
             p.name = p.name.trim().chars().take(40).collect();
             if let Some(o) = p.data.as_object_mut() {
@@ -387,6 +414,12 @@ impl Settings {
                     o.remove(k);
                 }
             }
+            // One preset per artist: the first one listed keeps them.
+            p.artists.retain_mut(|a| {
+                *a = a.trim().chars().take(80).collect();
+                !a.is_empty() && taken.insert(artist_key(a))
+            });
+            p.artists.truncate(50);
             !p.name.is_empty() && p.data.is_object() && seen.insert(p.name.to_lowercase())
         });
         self.presets.truncate(40);
@@ -402,17 +435,10 @@ impl Settings {
         if v.is_empty() { vec![[1.0; 3]] } else { v }
     }
 
-    /// Options of the selected style.
-    /// Returns the current look as a preset.
+    /// The current look as a preset.
     #[cfg(test)]
     pub fn to_preset(&self, name: &str) -> Preset {
-        let mut data = serde_json::to_value(self).unwrap_or_default();
-        if let Some(o) = data.as_object_mut() {
-            for k in PRESET_SKIP {
-                o.remove(k);
-            }
-        }
-        Preset { name: name.into(), data }
+        Preset { name: name.into(), data: self.look(), ..Default::default() }
     }
 
     /// These settings with the preset applied (anything not in the preset stays as is).
@@ -426,6 +452,29 @@ impl Settings {
             }
         }
         serde_json::from_value::<Settings>(v).map(Settings::sanitized).unwrap_or_else(|_| self.clone())
+    }
+
+    /// The look alone, as presets store it.
+    pub fn look(&self) -> serde_json::Value {
+        let mut data = serde_json::to_value(self).unwrap_or_default();
+        if let Some(o) = data.as_object_mut() {
+            for k in PRESET_SKIP {
+                o.remove(k);
+            }
+        }
+        data
+    }
+
+    /// The preset linked to the artist, or the one for everyone else (then the bool is true).
+    /// Several artists ("A, B feat. C"): the full name first, then one by one in that order.
+    pub fn preset_for(&self, artist: &str) -> Option<(&Preset, bool)> {
+        let with = |key: String| self.presets.iter().find(|p| p.artists.iter().any(|a| artist_key(a) == key));
+        std::iter::once(artist.to_string())
+            .chain(split_artists(artist))
+            .filter(|a| !a.trim().is_empty() && a.trim() != EVERYONE)
+            .find_map(|a| with(artist_key(&a)))
+            .map(|p| (p, false))
+            .or_else(|| with(EVERYONE.into()).map(|p| (p, true)))
     }
 
     /// Which preset is applied right now (if nothing was changed since).
@@ -482,6 +531,22 @@ fn parse_hex(s: &str) -> Option<[f32; 3]> {
         ((v >> 8) & 0xff) as f32 / 255.0,
         (v & 0xff) as f32 / 255.0,
     ])
+}
+
+/// Simplified artist name, so spelling details do not matter.
+fn artist_key(name: &str) -> String {
+    let key: String = name.chars().flat_map(char::to_lowercase).map(|c| if c == 'ı' { 'i' } else { c }).filter(|c| c.is_alphanumeric()).collect();
+    // Names made of signs only (and `EVERYONE`).
+    if key.is_empty() { name.trim().to_lowercase() } else { key }
+}
+
+/// "A, B & C feat. D" → A, B, C, D.
+fn split_artists(names: &str) -> Vec<String> {
+    let mut t = names.to_string();
+    for sep in [" featuring ", " feat. ", " Feat. ", " feat ", " ft. ", " Ft. ", " ft ", " x ", " X ", " & ", " / ", " ve ", " and ", ";"] {
+        t = t.replace(sep, ",");
+    }
+    t.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()
 }
 
 #[cfg(test)]
@@ -544,5 +609,28 @@ mod tests {
         let y = x.with_preset(&x.presets[1]);
         assert_eq!((y.layout.as_str(), y.copies()), ("scattered", 3));
         assert_eq!(y.active_preset(), Some(1));
+    }
+
+    #[test]
+    fn artist_presets() {
+        let link = |name: &str, artists: &[&str]| Preset { artists: artists.iter().map(|a| a.to_string()).collect(), ..Settings::default().to_preset(name) };
+        let mut s = Settings { presets: vec![link("duo", &["Simon & Garfunkel"]), link("tr", &["Işın Karaca", "Sezen Aksu"]), link("b", &["sezen aksu", "Beyoncé"])], ..Default::default() }.sanitized();
+        let of = |s: &Settings, a: &str| s.preset_for(a).map(|(p, others)| (p.name.clone(), others));
+        let own = |n: &str| Some((n.to_string(), false));
+        assert_eq!(s.presets[2].artists, ["Beyoncé"], "an artist belongs to one preset");
+        assert_eq!(of(&s, "SEZEN AKSU"), own("tr"));
+        assert_eq!(of(&s, "IŞIN KARACA"), own("tr"));
+        assert_eq!(of(&s, "Tarkan, Sezen Aksu"), own("tr"));
+        assert_eq!(of(&s, "JAY-Z feat. Beyoncé"), own("b"));
+        assert_eq!(of(&s, "Simon & Garfunkel"), own("duo"));
+        assert_eq!(of(&s, "Paul Simon"), None);
+        assert_eq!(of(&s, ""), None);
+        s.presets.push(link("rest", &["*"]));
+        assert_eq!(of(&s, "Paul Simon"), Some(("rest".into(), true)));
+        assert_eq!(of(&s, "Beyoncé"), own("b"));
+        // Old settings files still load, and the links never travel inside a look.
+        let old: Settings = serde_json::from_str(r#"{"presets":[{"name":"x","data":{"size":50}}],"style_opts":{"sade":{"shake_icons":true}}}"#).unwrap();
+        assert!(old.presets[0].artists.is_empty() && old.hotkeys);
+        assert!(s.look().get("base_look").is_none() && s.look().get("hk_next").is_none());
     }
 }

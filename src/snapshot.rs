@@ -89,8 +89,9 @@ pub fn run(dir: &str) -> windows::core::Result<()> {
             let mut ov = Overlay::new(hwnd, &s)?;
             let ctx = Ctx { lines: &lines, song_ms: 5_000 + 1500, wall: 1.7, seed: 1234, s: &s, area: ov.area, scale: ov.scale, card: None, audio: Default::default(), progress: Some(0.4), has_cover: false };
             let out = styles::frame(&ctx, &mut ov);
-            let (_, _, w, h, px) = ov.snapshot(&out.blocks, &out.shapes, 1.7)?;
+            let (x, y, w, h, px) = ov.snapshot(&out.blocks, &out.shapes, 1.7)?;
             write_bmp(&format!("{dir}/look_{name}.bmp"), w, h, &px).ok();
+            report.push_str(&format!("look\t{name}\t{x}\t{y}\t{w}\t{h}\t{}\n", out.blocks.len()));
             let t0 = std::time::Instant::now();
             for f in 0..60 {
                 let ctx = Ctx { lines: &lines, song_ms: 5_000 + f * 16, wall: f as f32 / 60.0, seed: 1234, s: &s, area: ov.area, scale: ov.scale, card: None, audio: Default::default(), progress: Some(0.4), has_cover: false };
@@ -108,7 +109,9 @@ pub fn run(dir: &str) -> windows::core::Result<()> {
 
 /// Development tool: `lyricsinwall.exe --snapshot-wall <folder>`. Looks that depend on the
 /// wallpaper (glass, automatic colors) drawn over a copy of the real wallpaper.
-pub fn run_on_wallpaper(dir: &str) -> windows::core::Result<()> {
+/// With `still`: over a fixed made-up picture, written without it and with screen positions
+/// in frames.tsv, so the frames of two builds can be compared pixel by pixel.
+pub fn run_on_wallpaper(dir: &str, still: bool) -> windows::core::Result<()> {
     let _ = std::fs::create_dir_all(dir);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -116,10 +119,17 @@ pub fn run_on_wallpaper(dir: &str) -> windows::core::Result<()> {
         let wc = WNDCLASSW { lpfnWndProc: Some(def_proc), hInstance: hinst, lpszClassName: w!("SloSnapshot"), ..Default::default() };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("SloSnapshot"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst), None)?;
-        let Some(wall) = crate::desktop::sample_wallpaper() else {
+        let Some(mut wall) = crate::desktop::sample_wallpaper() else {
             eprintln!("no wallpaper copy");
             return Ok(());
         };
+        if still {
+            for (i, p) in wall.px.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (i as i32 % wall.w, i as i32 / wall.w);
+                p[..3].copy_from_slice(&[(x * 3 % 256) as u8, (y * 2 % 256) as u8, if (x / 24 + y / 24) % 2 == 0 { 40 } else { 200 }]);
+            }
+        }
+        let mut report = String::new();
         let wall = std::sync::Arc::new(wall);
         let lines = vec![
             Line { time_ms: 1_000, text: "I've held on for as long as I can".into(), ..Default::default() },
@@ -132,6 +142,9 @@ pub fn run_on_wallpaper(dir: &str) -> windows::core::Result<()> {
             ("lay_circle_trail4", r##"{"layout":"circle","trail":4,"width":0.45,"anchor_y":0.5,"many":1}"##),
             ("lay_circle_shuffle", r##"{"layout":"circle","layout_order":"shuffle","trail":4,"width":0.45,"anchor_y":0.5,"many":1}"##),
             ("lay_scatter_trail3", r##"{"style_opts":{"sade":{"scatter":true}},"trail":3,"many":1}"##),
+            ("react_neon_glitch", r##"{"style":"daktilo","size":57,"width":1.0,"color_mode":"gecis","colors":["#ff5e62","#ffc371"],"style_opts":{"daktilo":{"react":1.0,"glow":0.21,"glow_size":1.0,"glitch":1.0}}}"##),
+            ("react_wave", r##"{"style":"dalga","style_opts":{"dalga":{"react":1.0,"glow":0.5,"backdrop":0.5}}}"##),
+            ("react_tremble_arc", r##"{"style":"titrek","curve":0.6,"style_opts":{"titrek":{"react":1.0,"outline":0.5}}}"##),
             ("karaoke", r##"{"karaoke":true,"size":56,"karaoke_pop":0.7}"##),
             ("lay_circle_copies5", r##"{"layout":"circle","extra":"copies","extra_count":5,"width":0.45,"anchor_y":0.5,"many":1}"##),
             ("lay_rings_copies_mixed", r##"{"layout":"rings","extra":"copies","extra_count":3,"copy_styles":true,"width":0.55,"anchor_y":0.45,"many":1}"##),
@@ -194,13 +207,22 @@ pub fn run_on_wallpaper(dir: &str) -> windows::core::Result<()> {
             // A few frames, so the glass panel has faded in.
             for k in 0..40 {
                 let t = 1.0 + k as f32 * 0.05;
+                let sound = if name.starts_with("react") { styles::Audio { bass: 1.0, treble: 0.9, level: 1.0, beat: 0.8, loud: 1.0 } } else { Default::default() };
                 let card = with_card.then_some(("Kayboldum", "Some Artist", 1.5));
-                let ctx = Ctx { lines: &lines, song_ms, wall: t, seed: 1234, s: &s, area: ov.area, scale: ov.scale, card, audio: Default::default(), progress: Some(0.4), has_cover: with_card };
+                let ctx = Ctx { lines: &lines, song_ms, wall: t, seed: 1234, s: &s, area: ov.area, scale: ov.scale, card, audio: sound, progress: Some(0.4), has_cover: with_card };
                 let out = styles::frame(&ctx, &mut ov);
                 shot = Some(ov.snapshot(&out.blocks, &out.shapes, t)?);
             }
             let (x, y, w, h, px) = shot.unwrap();
-            write_bmp_over(&format!("{dir}/wall_{name}.bmp"), (x, y, w, h), &px, &wall).ok();
+            if still {
+                write_bmp(&format!("{dir}/wall_{name}.bmp"), w, h, &px).ok();
+                report.push_str(&format!("wall\t{name}\t{x}\t{y}\t{w}\t{h}\n"));
+            } else {
+                write_bmp_over(&format!("{dir}/wall_{name}.bmp"), (x, y, w, h), &px, &wall).ok();
+            }
+        }
+        if still {
+            std::fs::write(format!("{dir}/frames.tsv"), report).ok();
         }
         let _ = DestroyWindow(hwnd);
     }
@@ -221,6 +243,78 @@ pub fn run_editor(dir: &str) -> windows::core::Result<()> {
         crate::editor::open(o, |_, _| {});
         if let Some((w, h, px)) = crate::editor::take_pixels() {
             write_bmp(&format!("{dir}/editor_{}.bmp", crate::styles::LAYOUTS[layout]), w, h, &px).ok();
+        }
+    }
+    Ok(())
+}
+
+/// Cost of a frame with the given settings file, as the app draws it (window update included),
+/// with made-up sound: `--bench <settings.json> [report.txt]`. Goes through 60 lines, so what
+/// the app keeps from line to line shows up in its memory use too.
+pub fn bench(settings: Option<&str>, report: Option<&str>) -> windows::core::Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
+        let wc = WNDCLASSW { lpfnWndProc: Some(def_proc), hInstance: hinst, lpszClassName: w!("SloSnapshot"), ..Default::default() };
+        RegisterClassW(&wc);
+        // Never shown.
+        let hwnd = CreateWindowExW(WS_EX_LAYERED, w!("SloSnapshot"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst), None)?;
+        let s: Settings = settings
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
+            .unwrap_or_default()
+            .sanitized();
+        let words = ["Gözlerin", "bir", "deniz", "hold", "me", "close", "kayboldum", "tonight", "içinde", "gece"];
+        let lines: Vec<Line> = (0..60)
+            .map(|k| Line { time_ms: 1_000 + k * 3_000, text: (0..7).map(|j| words[(k as usize * 7 + j * (k as usize % 9 + 1)) % 10]).collect::<Vec<_>>().join(" "), ..Default::default() })
+            .collect();
+        let mut ov = Overlay::new(hwnd, &s)?;
+        // Glass needs a wallpaper: a made-up one, the size of a real copy.
+        if ov.wants_wall() {
+            let (w, h) = (ov.area.2 as i32 / 4, ov.area.3 as i32 / 4);
+            let px = (0..w * h).flat_map(|i| [(i % w * 3) as u8, (i / w * 2) as u8, (i / 7) as u8, 255]).collect();
+            ov.set_wall(Some(std::sync::Arc::new(crate::desktop::WallSample { x: ov.area.0 as i32, y: ov.area.1 as i32, sw: w * 4, sh: h * 4, w, h, px })));
+        }
+        let cover = crate::media::Cover { size: 160, px: vec![200; 160 * 160 * 4], palette: vec![[1.0, 0.6, 0.3], [0.3, 0.9, 0.8]], hash: 1 };
+        ov.set_cover(Some(std::sync::Arc::new(cover)));
+        let (mut style, mut draw, mut n) = (0.0f64, 0.0f64, 0u32);
+        let (mut card_ms, mut card_n) = (0.0f64, 0u32);
+        let react = s.style_opts().react > 0.0;
+        // SLO_BENCH_STEP=10: only every 10th of those frames (heavy looks take a while).
+        let step = std::env::var("SLO_BENCH_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+        for f in (0..(60 * 3 * 60 / 12 + 100)).step_by(step) {
+            // Every 12th frame of 60 fps: all lines in a short run.
+            let ms = 1_000 + f as i64 * 200;
+            // The last 100 frames are a song change: the title card is up too.
+            let card = (f >= 900).then_some(("A song with a longer title", "The artist", (f % 40) as f32 * 0.1));
+            let t = ms as f32 / 1000.0;
+            let a = if react {
+                styles::Audio { bass: (t * 5.0).sin().abs(), treble: (t * 7.0).sin().abs(), level: 0.7, beat: (1.0 - (t * 2.0).fract()).powi(3), ..Default::default() }
+            } else {
+                Default::default()
+            };
+            let ctx = Ctx { lines: &lines, song_ms: ms, wall: t, seed: 7, s: &s, area: ov.area, scale: ov.scale, card, audio: a, progress: Some(0.4), has_cover: true };
+            let t0 = std::time::Instant::now();
+            let out = styles::frame(&ctx, &mut ov);
+            let t1 = std::time::Instant::now();
+            ov.draw(&out.blocks, &out.shapes, t)?;
+            if card.is_some() {
+                card_ms += t0.elapsed().as_secs_f64();
+                card_n += 1;
+                continue;
+            }
+            style += (t1 - t0).as_secs_f64();
+            draw += t1.elapsed().as_secs_f64();
+            n += 1;
+        }
+        let text = format!("layout {:.2} ms  draw {:.2} ms per frame, {:.2} ms at a song change\n", style * 1000.0 / n as f64, draw * 1000.0 / n as f64, card_ms * 1000.0 / card_n as f64);
+        match report {
+            Some(p) => {
+                let _ = std::fs::write(p, text);
+                // Stays a moment, so its memory can be measured from outside.
+                std::thread::sleep(std::time::Duration::from_secs(8));
+            }
+            None => print!("{text}"),
         }
     }
     Ok(())

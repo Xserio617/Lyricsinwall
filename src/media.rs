@@ -2,7 +2,7 @@
 //! and YouTube Music apps, and YouTube / YouTube Music in the browser.
 //! No API, login or key of any service is needed.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -59,6 +59,34 @@ impl Source {
         } else {
             None
         }
+    }
+}
+
+/// What the shortcuts and the control buttons can ask the player to do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cmd {
+    PlayPause,
+    Next,
+    Previous,
+}
+
+impl Cmd {
+    pub fn from_name(name: &str) -> Option<Cmd> {
+        match name {
+            "play" => Some(Cmd::PlayPause),
+            "next" => Some(Cmd::Next),
+            "prev" => Some(Cmd::Previous),
+            _ => None,
+        }
+    }
+}
+
+/// Asks the player itself through Windows, so it works whatever is in front.
+fn run_command(s: &Session, cmd: Cmd) -> windows::core::Result<bool> {
+    match cmd {
+        Cmd::PlayPause => s.TryTogglePlayPauseAsync()?.join(),
+        Cmd::Next => s.TrySkipNextAsync()?.join(),
+        Cmd::Previous => s.TrySkipPreviousAsync()?.join(),
     }
 }
 
@@ -125,7 +153,9 @@ impl Shared {
     }
 }
 
-pub fn spawn(shared: Arc<Mutex<Shared>>) {
+/// Starts following the player; commands for it go into the returned channel.
+pub fn spawn(shared: Arc<Mutex<Shared>>) -> mpsc::Sender<Cmd> {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -181,15 +211,28 @@ pub fn spawn(shared: Arc<Mutex<Shared>>) {
                     }
                     if changed {
                         current = Some(info.track.clone());
-                        // Your own .lrc files first, otherwise LRCLIB.
-                        let l = lyrics::local(&info.track.artist, &info.track.title).unwrap_or_else(|| {
-                            lyrics::fetch_in_child(&info.track.artist, &info.track.title, &info.album, info.duration_ms)
+                        // On a thread of its own: the player must stay in sight (and obey) meanwhile.
+                        let shared = shared.clone();
+                        thread::spawn(move || {
+                            let is_current = |st: &Shared| st.track.as_ref() == Some(&info.track);
+                            // Your own .lrc files first, otherwise LRCLIB.
+                            let l = match lyrics::local(&info.track.artist, &info.track.title) {
+                                Some(l) => l,
+                                None => {
+                                    // Skipping through songs: only look up the one it stops at.
+                                    thread::sleep(Duration::from_millis(350));
+                                    if !is_current(&shared.lock().unwrap()) {
+                                        return;
+                                    }
+                                    lyrics::fetch_in_child(&info.track.artist, &info.track.title, &info.album, info.duration_ms)
+                                }
+                            };
+                            // Store it if the song has not changed meanwhile.
+                            let mut st = shared.lock().unwrap();
+                            if is_current(&st) {
+                                st.lyrics = l;
+                            }
                         });
-                        let mut st = shared.lock().unwrap();
-                        // Store it if the song has not changed meanwhile.
-                        if st.track.as_ref() == Some(&info.track) {
-                            st.lyrics = l;
-                        }
                     }
                 }
                 None => {
@@ -202,9 +245,22 @@ pub fn spawn(shared: Arc<Mutex<Shared>>) {
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(400));
+            match rx.recv_timeout(Duration::from_millis(400)) {
+                Ok(cmd) => {
+                    let allowed = shared.lock().unwrap().allowed;
+                    if let Some((s, _)) = manager.as_ref().and_then(|m| pick_session(m, allowed, &current_app)) {
+                        let _ = run_command(&s, cmd);
+                    }
+                    // Look again soon: the player needs a moment to react.
+                    thread::sleep(Duration::from_millis(80));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // Only while the program is closing.
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
         }
     });
+    tx
 }
 
 /// Which session's lyrics to show: playing ones first (by priority);

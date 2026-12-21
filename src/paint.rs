@@ -327,6 +327,59 @@ pub fn glass(theme: &Theme, rows: &mut [&mut [u8]], w: usize, origin: (f32, f32)
     }
 }
 
+/// The glass panel painted once at full opacity. It only depends on its place and the
+/// wallpaper, so most frames just lay it under the text.
+pub struct PanelLayer {
+    panel: Panel,
+    x: i32,
+    y: i32,
+    w: usize,
+    px: Vec<u8>,
+}
+
+impl PanelLayer {
+    pub fn new(theme: &Theme, p: &Panel, wall: Option<&WallBlur>, scale: f32) -> PanelLayer {
+        let panel = Panel { alpha: 1.0, ..*p };
+        let (x0, y0, x1, y1) = panel.bounds();
+        let (x, y) = (x0.floor() as i32, y0.floor() as i32);
+        let w = (x1.ceil() as i32 - x).max(1) as usize;
+        let h = (y1.ceil() as i32 - y).max(1) as usize;
+        let mut px = vec![0u8; w * h * 4];
+        let mut rows: Vec<&mut [u8]> = px.chunks_exact_mut(w * 4).collect();
+        glass(theme, &mut rows, w, (x as f32, y as f32), &panel, wall, scale);
+        PanelLayer { panel, x, y, w, px }
+    }
+
+    /// Whether this is the panel `p` (at any opacity).
+    pub fn is(&self, p: &Panel) -> bool {
+        self.panel == Panel { alpha: 1.0, ..*p }
+    }
+
+    /// Lays the panel under what is already in `rows`; `origin` is the screen position of
+    /// their first pixel.
+    pub fn under(&self, rows: &mut [&mut [u8]], w: usize, origin: (i32, i32), alpha: f32) {
+        let al = (alpha.clamp(0.0, 1.0) * 256.0).round() as u32;
+        let (x0, x1) = (self.x.max(origin.0), (self.x + self.w as i32).min(origin.0 + w as i32));
+        if x1 <= x0 || al == 0 {
+            return;
+        }
+        for (y, line) in self.px.chunks_exact(self.w * 4).enumerate() {
+            let ry = self.y + y as i32 - origin.1;
+            if ry < 0 || ry >= rows.len() as i32 {
+                continue;
+            }
+            let src = &line[(x0 - self.x) as usize * 4..(x1 - self.x) as usize * 4];
+            let dst = &mut rows[ry as usize][(x0 - origin.0) as usize * 4..(x1 - origin.0) as usize * 4];
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                let k = (255 - d[3] as u32) * al;
+                for c in 0..4 {
+                    d[c] = (d[c] as u32 + (s[c] as u32 * k + 32_640) / 65_280).min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
 impl Look {
     /// Blur radius of the wallpaper copy for glass (the panel's if there is one).
     pub fn blur_radius(&self) -> Option<usize> {
@@ -359,7 +412,8 @@ impl Look {
                 [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0]
             },
             glitch: o.glitch,
-            backdrop: o.backdrop,
+            // A panel already is a backdrop; both would darken the same spot twice.
+            backdrop: if s.panel != "none" && !s.scattered() { 0.0 } else { o.backdrop },
             theme: Theme::of(&s.theme, s.theme_blur),
             panel: Theme::panel(&s.panel, s.theme_blur),
             curve: s.curve,
@@ -464,6 +518,54 @@ fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
     }
 }
 
+/// Rounds a non-negative value to a byte (`f32::round` is a slow call on plain x86-64).
+#[inline(always)]
+fn to_u8(v: f32) -> u8 {
+    (v + 0.5) as u8
+}
+
+/// A color times `k`, rounded to bytes (all four channels at once).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn glow_px(c: [f32; 4], k: f32) -> [u8; 4] {
+    use std::arch::x86_64::*;
+    // SSE2 is always there on x86-64.
+    unsafe {
+        let v = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(c.as_ptr()), _mm_set1_ps(k)), _mm_set1_ps(0.5));
+        let i = _mm_cvttps_epi32(v);
+        let s = _mm_packs_epi32(i, i);
+        _mm_cvtsi128_si32(_mm_packus_epi16(s, s)).to_ne_bytes()
+    }
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn glow_px(c: [f32; 4], k: f32) -> [u8; 4] {
+    c.map(|v| to_u8(v * k))
+}
+
+/// How much the glow copy is shrunk for a blur radius.
+fn glow_shrink(br: usize) -> usize {
+    if br >= 10 { 4 } else { 2 }
+}
+
+/// The part of the rows with anything in it: (x0, y0, x1, y1), ends excluded.
+fn ink_bounds(rows: &[&mut [u8]], w: usize) -> Option<(usize, usize, usize, usize)> {
+    let lit = |p: &[u8]| p[0] | p[1] | p[2] != 0;
+    let any = |r: &[u8]| r[..w * 4].iter().fold(0u8, |a, &b| a | b) != 0;
+    let y0 = rows.iter().position(|r| any(r))?;
+    let y1 = rows.iter().rposition(|r| any(r))? + 1;
+    let (mut x0, mut x1) = (w, 0);
+    for r in &rows[y0..y1] {
+        // Only look outside what is already known to be inside.
+        if let Some(x) = r[..x0 * 4].chunks_exact(4).position(lit) {
+            x0 = x;
+        }
+        if let Some(x) = r[x1 * 4..w * 4].chunks_exact(4).rposition(lit) {
+            x1 += x + 1;
+        }
+    }
+    (x0 < x1).then_some((x0, y0, x1, y1))
+}
+
 /// Turns masks into color, keeping its buffers between frames.
 #[derive(Default)]
 pub struct Composer {
@@ -480,6 +582,37 @@ impl Composer {
     /// `rows`: the region's rows (BGRX, masks), turned into premultiplied BGRA in place.
     /// `text_box`: the area the text covers (x, y, w, h), in region coordinates.
     pub fn compose(&mut self, look: &Look, rows: &mut [&mut [u8]], w: usize, text_box: (f32, f32, f32, f32), time: f32, font_px: f32) {
+        // Regions have wide empty margins (room for motion): paint only around the ink.
+        if let Some((x0, y0, x1, y1)) = ink_bounds(rows, w) {
+            let (m, f) = if look.glow > 0.0 {
+                let br = look.box_radius(font_px);
+                let f = glow_shrink(br);
+                (3 * (br / f).max(1) * f + 2 * f, f)
+            } else {
+                (0, 1)
+            };
+            // Starts on a whole cell of the shrunk glow copy, so the result does not depend on the crop.
+            let (cx, cy) = (x0.saturating_sub(m) / f * f, y0.saturating_sub(m) / f * f);
+            let (ex, ey) = ((x1 + m).min(w), (y1 + m).min(rows.len()));
+            let mut part: Vec<&mut [u8]> = rows[cy..ey].iter_mut().map(|r| &mut r[cx * 4..ex * 4]).collect();
+            let (tx, ty, tw, th) = text_box;
+            self.paint_ink(look, &mut part, ex - cx, (tx - cx as f32, ty - cy as f32, tw, th), time, font_px);
+        }
+        if look.backdrop > 0.0 {
+            self.backdrop(look, rows, w, font_px);
+        }
+        if look.glitch > 0.0 {
+            glitch(look.glitch, rows, w, time, font_px);
+        }
+    }
+
+    /// Gives the memory back (nothing is on screen).
+    pub fn release(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Color and glow of the masks in `rows` (see `compose`).
+    fn paint_ink(&mut self, look: &Look, rows: &mut [&mut [u8]], w: usize, text_box: (f32, f32, f32, f32), time: f32, font_px: f32) {
         let h = rows.len();
         let (tx, ty, tw, th) = text_box;
         let (tw, th) = (tw.max(1.0), th.max(1.0));
@@ -515,7 +648,7 @@ impl Composer {
         // Neon: blur a shrunk copy of the text (even smaller for a wide glow).
         let glow_on = look.glow > 0.0;
         let br = look.box_radius(font_px);
-        let f = if br >= 10 { 4 } else { 2 };
+        let f = glow_shrink(br);
         let ff = f as f32;
         let (hw, hh) = (w.div_ceil(f), h.div_ceil(f));
         if glow_on {
@@ -527,8 +660,7 @@ impl Composer {
             }
             for (y, row) in rows.iter().enumerate() {
                 let base = (y / f) * hw;
-                for x in 0..w {
-                    let p = &row[x * 4..x * 4 + 4];
+                for (x, p) in row.chunks_exact(4).enumerate() {
                     if p[1] == 0 {
                         continue;
                     }
@@ -559,6 +691,7 @@ impl Composer {
         }
         let k = look.glow * 3.2;
         // Upscaling tables: (x0, x1, weight) for each column.
+        let wv = look.glow * 0.45;
         let xtab: Vec<(usize, usize, f32)> = if glow_on {
             (0..w)
                 .map(|x| {
@@ -599,26 +732,34 @@ impl Composer {
                     }
                 }
             }
-            for x in 0..w {
-                let p = &mut row[x * 4..x * 4 + 4];
+            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                let empty = p[0] | p[1] | p[2] == 0;
+                if empty && !row_glow {
+                    continue;
+                }
                 let mut ga = 0.0;
                 let mut gx = (0usize, 0usize, 0.0f32);
                 if row_glow {
                     gx = xtab[x];
-                    if !hot[gx.0] && !hot[gx.1] && p[0] | p[1] | p[2] == 0 {
+                    if empty && !hot[gx.0] && !hot[gx.1] {
                         continue;
                     }
                     let a = rowa[gx.0] + (rowa[gx.1] - rowa[gx.0]) * gx.2;
                     ga = (a * k).min(1.0);
                 }
-                if p[0] | p[1] | p[2] == 0 && ga < 0.002 {
+                if empty && ga < 0.002 {
+                    continue;
+                }
+                if empty && !dist {
+                    // Only glow here (most of the lit pixels).
+                    let gc = color_at(0.0, x, y);
+                    p.copy_from_slice(&glow_px([gc[2], gc[1], gc[0], 1.0], ga * 255.0));
                     continue;
                 }
                 let at = p[1] as f32 / 255.0;
                 let mut c = if at > 0.0 { color_at(if dist { tval(p) } else { 0.0 }, x, y) } else { [0.0; 3] };
                 if glow_on {
                     // Neon tube: the inside of the text shifts toward white as it glows.
-                    let wv = look.glow * 0.45;
                     for v in &mut c {
                         *v += (1.0 - *v) * wv;
                     }
@@ -639,19 +780,13 @@ impl Composer {
                 let a = at + (1.0 - at) * ga + (1.0 - ga) * sh;
                 let oc = &look.outline_color;
                 let out = |i: usize| {
-                    ((c[i] * at + (1.0 - at) * (gc[i] * ga + (1.0 - ga) * sh * oc[i])) * 255.0).round().min(255.0) as u8
+                    to_u8((c[i] * at + (1.0 - at) * (gc[i] * ga + (1.0 - ga) * sh * oc[i])) * 255.0)
                 };
                 p[0] = out(2);
                 p[1] = out(1);
                 p[2] = out(0);
-                p[3] = (a.min(1.0) * 255.0).round() as u8;
+                p[3] = to_u8(a * 255.0);
             }
-        }
-        if look.backdrop > 0.0 {
-            self.backdrop(look, rows, w, font_px);
-        }
-        if look.glitch > 0.0 {
-            glitch(look.glitch, rows, w, time, font_px);
         }
     }
 
@@ -668,8 +803,27 @@ impl Composer {
         }
         // Height of the glass: the coverage blurred, so it rises smoothly from the edges inward.
         let r = ((font_px * 0.045).round() as usize).max(1);
+        // Only the part with letters (and the reach of the blur around it).
+        let row_ink = |y: usize| mask[y * w..(y + 1) * w].iter().any(|&m| m != 0);
+        let Some(y0) = (0..h).find(|&y| row_ink(y)) else { return };
+        let y1 = (y0..h).rev().find(|&y| row_ink(y)).map_or(y0, |y| y) + 1;
+        let (mut x0, mut x1) = (w, 0);
+        for line in mask[y0 * w..y1 * w].chunks_exact(w) {
+            if let Some(a) = line.iter().position(|&m| m != 0) {
+                x0 = x0.min(a);
+                x1 = x1.max(line.iter().rposition(|&m| m != 0).unwrap_or(a) + 1);
+            }
+        }
+        let m = 2 * r + 1;
+        let (cx, cy, ex, ey) = (x0.saturating_sub(m), y0.saturating_sub(m), (x1 + m).min(w), (y1 + m).min(h));
+        let (full_w, origin) = (w, (origin.0 + cx as f32, origin.1 + cy as f32));
+        let (w, h) = (ex - cx, ey - cy);
+        let cover = |x: usize, y: usize| mask[(y + cy) * full_w + x + cx];
         self.ga.clear();
-        self.ga.extend(mask[..w * h].iter().map(|&m| m as f32 / 255.0));
+        for y in cy..ey {
+            self.ga.extend(mask[y * full_w + cx..y * full_w + ex].iter().map(|&m| m as f32 / 255.0));
+        }
+        self.tmp_a.clear();
         self.tmp_a.resize(w * h, 0.0);
         for _ in 0..2 {
             box_h(&self.ga, &mut self.tmp_a, w, h, r);
@@ -680,9 +834,10 @@ impl Composer {
         let slope = 2.0 * r as f32 + 1.0;
         let bend = font_px * 0.4 * t.refract;
         let light = (-0.45f32, -0.89f32);
-        for (y, row) in rows.iter_mut().enumerate() {
+        for (y, row) in rows[cy..ey].iter_mut().enumerate() {
+            let row = &mut row[cx * 4..ex * 4];
             for x in 0..w {
-                let m = mask[y * w + x];
+                let m = cover(x, y);
                 if m == 0 {
                     continue;
                 }
@@ -729,10 +884,10 @@ impl Composer {
                     *v = (*v + (1.0 - *v) * hl).clamp(0.0, 1.0);
                 }
                 let keep = 1.0 - m;
-                px[0] = (c[2] * m * 255.0 + px[0] as f32 * keep).round().min(255.0) as u8;
-                px[1] = (c[1] * m * 255.0 + px[1] as f32 * keep).round().min(255.0) as u8;
-                px[2] = (c[0] * m * 255.0 + px[2] as f32 * keep).round().min(255.0) as u8;
-                px[3] = ((m + a * keep) * 255.0).round().min(255.0) as u8;
+                px[0] = to_u8(c[2] * m * 255.0 + px[0] as f32 * keep);
+                px[1] = to_u8(c[1] * m * 255.0 + px[1] as f32 * keep);
+                px[2] = to_u8(c[0] * m * 255.0 + px[2] as f32 * keep);
+                px[3] = to_u8((m + a * keep) * 255.0);
             }
         }
     }
@@ -761,23 +916,40 @@ impl Composer {
             box_v(&self.tmp_a, &mut self.ga, hw, hh, r);
         }
         let strength = look.backdrop * 0.75;
+        // Per column: the two cells to blend and the weight. Per row: the cells, already blended
+        // vertically. Most of a region is empty; pixels between two empty cells are skipped.
+        let xtab: Vec<(usize, usize, f32)> = (0..w)
+            .map(|x| {
+                let fx = ((x as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (hw - 1) as f32);
+                (fx as usize, (fx as usize + 1).min(hw - 1), fx.fract())
+            })
+            .collect();
+        let mut cells = vec![0.0f32; hw];
         for (y, row) in rows.iter_mut().enumerate() {
             let fy = ((y as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (hh - 1) as f32);
             let (y0, wy) = (fy as usize, fy.fract());
             let y1 = (y0 + 1).min(hh - 1);
-            for x in 0..w {
-                let fx = ((x as f32 + 0.5) / f as f32 - 0.5).clamp(0.0, (hw - 1) as f32);
-                let (x0, wx) = (fx as usize, fx.fract());
-                let x1 = (x0 + 1).min(hw - 1);
-                let g = |yy: usize| self.ga[yy * hw + x0] + (self.ga[yy * hw + x1] - self.ga[yy * hw + x0]) * wx;
-                let v = g(y0) + (g(y1) - g(y0)) * wy;
+            let (r0, r1) = (&self.ga[y0 * hw..(y0 + 1) * hw], &self.ga[y1 * hw..(y1 + 1) * hw]);
+            let mut most = 0.0f32;
+            for i in 0..hw {
+                cells[i] = r0[i] + (r1[i] - r0[i]) * wy;
+                most = most.max(cells[i]);
+            }
+            if most <= 0.01 {
+                continue;
+            }
+            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                let (x0, x1, wx) = xtab[x];
+                if cells[x0] <= 0.01 && cells[x1] <= 0.01 {
+                    continue;
+                }
+                let v = cells[x0] + (cells[x1] - cells[x0]) * wx;
                 // Soft threshold: solid around the text, fading out softly beyond.
                 let t = ((v - 0.01) / 0.07).clamp(0.0, 1.0);
                 let bd = t * t * (3.0 - 2.0 * t) * strength;
                 if bd < 0.004 {
                     continue;
                 }
-                let p = &mut row[x * 4..x * 4 + 4];
                 let keep = 1.0 - p[3] as f32 / 255.0;
                 // Dark backdrop (premultiplied, almost black).
                 let add = bd * keep;
@@ -798,7 +970,8 @@ fn glitch(amount: f32, rows: &mut [&mut [u8]], w: usize, time: f32, font_px: f32
     let burst = (mix(bucket ^ 0xA5) % 100) as f32 / 100.0 < 0.25 * amount + 0.05;
     let d = ((font_px * 0.06 * amount * if burst { 2.5 } else { 1.0 }).round() as usize).clamp(1, 24);
     let mut tmp = vec![0u8; w * 4];
-    for row in rows.iter_mut() {
+    // Rows above and below the text stay empty.
+    for row in rows.iter_mut().filter(|r| r.iter().fold(0u8, |a, &b| a | b) != 0) {
         tmp.copy_from_slice(row);
         for x in 0..w {
             let r = if x >= d { tmp[(x - d) * 4 + 2] } else { 0 };

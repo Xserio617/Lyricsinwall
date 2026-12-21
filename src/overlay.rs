@@ -56,6 +56,8 @@ struct Laid {
     h: f32,
     chars: Option<Vec<UnitBox>>,
     words: Option<Vec<UnitBox>>,
+    /// Frame it was last used in.
+    used: u64,
 }
 
 type Key = (String, Role, u32, Align);
@@ -196,12 +198,19 @@ pub struct Overlay {
     /// In the scattered layout each text sits in its own small layered window
     /// (instead of one screen-sized canvas): (window, visible).
     pieces: Vec<(HWND, bool)>,
+    /// The painted glass panel, kept until it moves or the wallpaper changes.
+    panel_layer: Option<paint::PanelLayer>,
     /// Whether the main window is empty (1x1 transparent) in the scattered layout.
     main_blank: bool,
     renderer: IDWriteTextRenderer,
     ink: Arc<AtomicU32>,
     tmap: Arc<Mutex<Vec<u8>>>,
     cache: HashMap<Key, Laid>,
+    /// Frame counter (for dropping layouts not used lately).
+    frame: u64,
+    /// Frames in a row the canvas has been much larger than needed, or nothing was shown.
+    oversized: u32,
+    blank: u32,
     last_sig: u64,
     look: Look,
     composer: Composer,
@@ -233,6 +242,8 @@ pub struct Overlay {
     pub monitor: HMONITOR,
     /// Work area (x, y, w, h) in pixels.
     pub area: (f32, f32, f32, f32),
+    /// All screens together (x, y, w, h).
+    desktop: (f32, f32, f32, f32),
 }
 
 fn role_idx(r: Role) -> usize {
@@ -359,11 +370,21 @@ impl Overlay {
                 unit_fmt,
                 canvas: Canvas { target, dc, bits, stride, w, h },
                 pieces: Vec::new(),
+                panel_layer: None,
                 main_blank: false,
                 renderer,
                 ink: ink_cell,
                 tmap,
                 cache: HashMap::new(),
+                desktop: (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN) as f32,
+                    GetSystemMetrics(SM_YVIRTUALSCREEN) as f32,
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN) as f32,
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN) as f32,
+                ),
+                frame: 0,
+                oversized: 0,
+                blank: 0,
                 last_sig: 0,
                 look: Look::from(s),
                 composer: Composer::default(),
@@ -395,8 +416,10 @@ impl Overlay {
     fn laid(&mut self, text: &str, role: Role, w: f32, align: Align) -> Option<&mut Laid> {
         let key: Key = (text.to_string(), role, w.round() as u32, align);
         if !self.cache.contains_key(&key) {
-            if self.cache.len() > 96 {
-                self.cache.clear();
+            // Each layout takes tens of kilobytes (letters have their own): keep the recent ones.
+            if self.cache.len() >= 24 {
+                let old = self.frame.saturating_sub(30);
+                self.cache.retain(|_, l| l.used >= old);
             }
             let wide: Vec<u16> = text.encode_utf16().collect();
             unsafe {
@@ -409,11 +432,14 @@ impl Overlay {
                 layout.GetMetrics(&mut m).ok()?;
                 self.cache.insert(
                     key.clone(),
-                    Laid { layout, left: m.left, top: m.top, w: m.width, h: m.height, chars: None, words: None },
+                    Laid { layout, left: m.left, top: m.top, w: m.width, h: m.height, chars: None, words: None, used: 0 },
                 );
             }
         }
-        self.cache.get_mut(&key)
+        let frame = self.frame;
+        let l = self.cache.get_mut(&key)?;
+        l.used = frame;
+        Some(l)
     }
 
     /// Font runs of the text: (utf16 start, length, index into `fonts`).
@@ -448,6 +474,7 @@ impl Overlay {
     pub fn set_look(&mut self, s: &Settings) {
         let blur = self.look.blur_radius();
         self.look = Look::from(s);
+        self.panel_layer = None;
         if self.look.blur_radius() != blur {
             self.wall_blur = None;
         }
@@ -486,6 +513,7 @@ impl Overlay {
         if !same {
             self.wall = wall;
             self.wall_blur = None;
+            self.panel_layer = None;
             self.last_sig = 0;
         }
     }
@@ -502,6 +530,7 @@ impl Overlay {
     fn blur(&mut self) -> Option<&WallBlur> {
         let r = self.look.blur_radius().unwrap_or(2);
         if self.wall_blur.as_ref().is_none_or(|b| b.radius != r) {
+            self.panel_layer = None;
             self.wall_blur = self.wall.as_ref().map(|w| WallBlur::new(w, r));
         }
         self.wall_blur.as_ref()
@@ -536,6 +565,19 @@ impl Overlay {
         if b.role == Role::Main { self.look.curve.abs() * 0.13 * lw } else { 0.0 }
     }
 
+    /// Screen box a block may paint in: its text box (x, y, w, h) bent, scaled and turned
+    /// around its middle, plus `pad` (letter motion, shadow, glow).
+    fn block_region(&self, b: &Block, (x, y, w, h): (f32, f32, f32, f32), pad: f32) -> (f32, f32, f32, f32) {
+        let arc = self.arc_grow(b, w);
+        let k = b.fx.scale.max(1.0);
+        // Bent letters lean over the ends by up to half their height.
+        let (hw, hh) = ((w * 0.5 + if arc > 0.0 { h * 0.5 } else { 0.0 }) * k, (h * 0.5 + arc) * k);
+        let (sn, cs) = b.fx.rot.to_radians().sin_cos();
+        let (ex, ey) = (cs.abs() * hw + sn.abs() * hh + pad * k, sn.abs() * hw + cs.abs() * hh + pad * k);
+        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+        (cx - ex, cy - ey, cx + ex, cy + ey)
+    }
+
     /// How far above its box a bent line reaches (pixels).
     fn arc_rise(&self, b: &Block, lw: f32) -> f32 {
         if b.fx.bend != 0.0 {
@@ -552,6 +594,16 @@ impl Overlay {
     /// Draws the blocks. Does nothing if the image matches the previous frame.
     /// `time`: continuous clock (s), for the rainbow flow.
     pub fn draw(&mut self, blocks: &[Block], shapes: &[Shape], time: f32) -> Result<()> {
+        self.frame += 1;
+        // Nothing on screen for a while (paused, no lyrics): give the drawing memory back.
+        self.blank = if blocks.is_empty() && shapes.is_empty() { self.blank.saturating_add(1) } else { 0 };
+        if self.blank == 50 {
+            self.cache.clear();
+            self.composer.release();
+            self.panel_layer = None;
+            self.mask = Vec::new();
+            self.resize_canvas(64, 64)?;
+        }
         self.last_time = self.time;
         self.time = time;
         let mut sig = signature(blocks) ^ shape_signature(shapes);
@@ -618,8 +670,8 @@ impl Overlay {
             if !ov.pieces[n].1 {
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
+                crate::game::place(hwnd);
                 ov.pieces[n].1 = true;
             }
             n += 1;
@@ -627,6 +679,14 @@ impl Overlay {
         })?;
         self.hide_pieces(n);
         Ok(())
+    }
+
+    /// Puts the main window and the pieces at their level (desktop, or above a game).
+    pub fn place(&self) {
+        crate::game::place(self.hwnd);
+        for (h, _) in &self.pieces {
+            crate::game::place(*h);
+        }
     }
 
     fn hide_pieces(&mut self, from: usize) {
@@ -679,7 +739,6 @@ impl Overlay {
             };
             let (lw, lh) = (l.w, l.h);
             let (x0, y0) = (b.x + l.left + b.fx.dx, b.y + l.top + b.fx.dy);
-            let grow = (b.fx.scale - 1.0).max(0.0) * lw.max(lh) * 0.5 + (b.fx.rot.to_radians().sin().abs()) * lw * 0.5 + self.arc_grow(b, lw);
             if b.fx.alpha > 0.003 {
                 let t = (x0, y0, x0 + lw, y0 + lh);
                 tb = Some(match tb {
@@ -687,8 +746,7 @@ impl Overlay {
                     Some(a) => (a.0.min(t.0), a.1.min(t.1), a.2.max(t.2), a.3.max(t.3)),
                 });
             }
-            let r = (x0 - pad - grow, y0 - pad - grow, x0 + lw + pad + grow, y0 + lh + pad + grow);
-            regions.push(Some(r));
+            regions.push(Some(self.block_region(b, (x0, y0, lw, lh), pad)));
         }
         self.blur();
         let tb = tb.unwrap_or_default();
@@ -826,11 +884,7 @@ impl Overlay {
             };
             let (lw, lh) = (l.w, l.h);
             let (x0, y0) = (b.x + l.left + b.fx.dx, b.y + l.top + b.fx.dy);
-            // Leave margins for scale, rotation and the arc.
-            let grow = (b.fx.scale - 1.0).max(0.0) * lw.max(lh) * 0.5
-                + (b.fx.rot.to_radians().sin().abs()) * lw * 0.5
-                + self.arc_grow(b, lw);
-            let r = (x0 - pad - grow, y0 - pad - grow, x0 + lw + pad + grow, y0 + lh + pad + grow);
+            let r = self.block_region(b, (x0, y0, lw, lh), pad);
             if b.fx.alpha > 0.003 {
                 let t = (x0, y0 - self.arc_rise(b, lw), x0 + lw, y0 + lh);
                 tb = Some(match tb {
@@ -873,6 +927,12 @@ impl Overlay {
             self.auto_colors(t);
         }
         let scale = self.scale;
+        // Nothing is seen outside the screens (but ink there still glows a little into view).
+        let m = self.look.glow_reach(font_px) + 2.0;
+        let (sx, sy, sw, sh) = self.desktop;
+        let bb = bb
+            .map(|(x0, y0, x1, y1)| (x0.max(sx - m), y0.max(sy - m), x1.min(sx + sw + m), y1.min(sy + sh + m)))
+            .filter(|(x0, y0, x1, y1)| x1 > x0 && y1 > y0);
         let (bx, by, bw, bh) = match bb {
             Some((x0, y0, x1, y1)) => (x0.floor() as i32, y0.floor() as i32, (x1 - x0).ceil() as i32, (y1 - y0).ceil() as i32),
             // Empty frame: 1x1 transparent.
@@ -880,7 +940,8 @@ impl Overlay {
         };
         let (bw, bh) = (bw.clamp(1, 16384), bh.clamp(1, 16384));
 
-        // 2) Grow the canvas if it is not big enough (with 25% headroom), clear the region to use.
+        // 2) Fit the canvas, clear the region to use.
+        self.trim_canvas(bw, bh)?;
         self.ensure_canvas(bw, bh)?;
         unsafe {
             for row in 0..bh {
@@ -918,7 +979,12 @@ impl Overlay {
                     self.composer.glass_text(&t, &mut rows, &self.mask, rw, ((bx + x0) as f32, (by + y0) as f32), self.wall_blur.as_ref(), font_px);
                 }
                 if let (Some(t), Some(p)) = (self.look.panel, panel) {
-                    paint::glass(&t, &mut rows, rw, ((bx + x0) as f32, (by + y0) as f32), &p, self.wall_blur.as_ref(), scale);
+                    if self.panel_layer.as_ref().is_none_or(|l| !l.is(&p)) {
+                        self.panel_layer = Some(paint::PanelLayer::new(&t, &p, self.wall_blur.as_ref(), scale));
+                    }
+                    if let Some(l) = &self.panel_layer {
+                        l.under(&mut rows, rw, (bx + x0, by + y0), p.alpha);
+                    }
                 }
             }
         }
@@ -1138,8 +1204,22 @@ impl Overlay {
         if c.w >= w && c.h >= h {
             return Ok(());
         }
-        let (cw, ch) = (w.max(c.w) * 5 / 4, h.max(c.h) * 5 / 4);
+        // Some headroom, only in the direction that grew.
+        let grow = |need: i32, have: i32| if need > have { (need + need / 16 + 63) / 64 * 64 } else { have };
+        let (cw, ch) = (grow(w, c.w), grow(h, c.h));
         self.resize_canvas(cw, ch)
+    }
+
+    /// Shrinks the canvas when it has been much larger than needed for a while (a long line
+    /// or a burst of motion is over). Before drawing: the pixels are lost.
+    fn trim_canvas(&mut self, w: i32, h: i32) -> Result<()> {
+        let have = self.canvas.w as i64 * self.canvas.h as i64;
+        self.oversized = if have > 512 * 256 && have > 2 * w as i64 * h as i64 { self.oversized + 1 } else { 0 };
+        if self.oversized > 120 {
+            self.oversized = 0;
+            self.resize_canvas(64, 64)?;
+        }
+        Ok(())
     }
 
     fn resize_canvas(&mut self, cw: i32, ch: i32) -> Result<()> {
@@ -1556,8 +1636,8 @@ pub fn fullscreen_on(mon: HMONITOR) -> bool {
         let mut cls = [0u16; 64];
         let n = GetClassNameW(fg, &mut cls) as usize;
         let cls = String::from_utf16_lossy(&cls[..n]);
-        // The desktop and the taskbar do not count as fullscreen.
-        if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&cls.as_str()) {
+        // The desktop, the taskbar and the Alt+Tab view do not count as fullscreen.
+        if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame"].contains(&cls.as_str()) {
             return false;
         }
         if !mon.is_invalid() && MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != mon {
@@ -1603,7 +1683,7 @@ fn rotated_bounds(reg: (i32, i32, i32, i32), src_c: (f32, f32), dst_c: (f32, f32
 fn new_piece_window() -> Result<HWND> {
     unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         unsafe {
-            if msg == WM_WINDOWPOSCHANGING {
+            if msg == WM_WINDOWPOSCHANGING && !crate::game::raised() {
                 let pos = &mut *(lp.0 as *mut WINDOWPOS);
                 pos.hwndInsertAfter = HWND_BOTTOM;
                 pos.flags &= !SWP_NOZORDER;

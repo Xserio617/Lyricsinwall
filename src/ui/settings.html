@@ -47,7 +47,7 @@
   .now {
     padding: 14px 20px 12px;
     display: grid;
-    grid-template-columns: auto 1fr;
+    grid-template-columns: auto 1fr auto;
     column-gap: 10px;
     align-items: baseline;
   }
@@ -66,6 +66,16 @@
     color: var(--muted);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
+
+  .controls { grid-column: 3; grid-row: 1 / span 2; align-self: center; display: flex; gap: 2px; }
+  .controls[hidden] { display: none; }
+  .controls button {
+    width: 32px; height: 32px; padding: 0;
+    display: flex; align-items: center; justify-content: center;
+    color: var(--fg); background: none; border: 0; border-radius: 5px; cursor: pointer;
+  }
+  .controls button:hover { background: var(--field); }
+  .controls svg { width: 16px; height: 16px; fill: currentColor; }
 
   /* --- Preview --- */
   .stage {
@@ -286,32 +296,50 @@
   @keyframes flow { from { background-position: 0 0; } to { background-position: -200% 0; } }
 
   /* Presets */
-  .presets-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
-  .preset {
-    position: relative;
-    height: 30px; padding: 0 12px;
+  .presets-list { margin-top: 4px; }
+  .preset { border-bottom: 1px solid var(--line); }
+  .preset-head { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+  .preset-apply {
+    flex: 1; min-width: 0; padding: 6px 0;
+    display: flex; align-items: center; gap: 10px;
+    font: inherit; color: var(--fg); text-align: left;
+    background: none; border: 0; cursor: pointer;
+  }
+  .preset-apply i {
+    width: 14px; height: 14px; flex: none; border-radius: 50%;
+    border: 1px solid var(--muted);
+  }
+  .preset-apply:hover i { border-color: var(--fg); }
+  .preset-apply[aria-pressed=true] i { border: 4px solid var(--fg); }
+  .preset-apply b, .preset-apply small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .preset-apply b { font-weight: 600; }
+  .preset-apply small { font-size: 12px; color: var(--muted); }
+  .preset-apply > span { min-width: 0; }
+  .preset-body { padding: 2px 0 12px 24px; display: grid; gap: 10px; }
+  .preset-body .line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+  .field {
+    height: 30px; width: 100%; padding: 0 10px;
     color: var(--fg); background: var(--field);
     border: 1px solid var(--field-line); border-radius: 5px;
-    font: 13px/1 "Segoe UI", sans-serif;
-    cursor: pointer;
-  }
-  .preset[aria-pressed=true] { background: var(--fg); color: var(--bg); border-color: var(--fg); }
-  .preset .x {
-    position: absolute; top: -6px; right: -6px;
-    width: 16px; height: 16px; border-radius: 50%;
-    display: none; align-items: center; justify-content: center;
-    background: var(--muted); color: var(--bg);
-    font: 11px/1 "Segoe UI", sans-serif;
-  }
-  .preset:hover .x { display: flex; }
-  .preset.add { color: var(--muted); border-style: dashed; }
-  .preset.add:hover { color: var(--fg); border-color: var(--fg); }
-  .preset-name {
-    height: 30px; width: 180px; padding: 0 10px;
-    color: var(--fg); background: var(--field);
-    border: 1px solid var(--fg); border-radius: 5px;
     font: 13px "Segoe UI", sans-serif; outline: none;
   }
+  .field:focus { border-color: var(--fg); }
+  .field.key { width: 150px; text-align: center; cursor: pointer; caret-color: transparent; }
+  .artists { display: flex; flex-wrap: wrap; gap: 6px; }
+  .artists:empty { display: none; }
+  .artist {
+    display: inline-flex; align-items: center; gap: 4px;
+    height: 26px; padding: 0 4px 0 9px;
+    background: var(--field); border: 1px solid var(--field-line); border-radius: 5px;
+    font-size: 12px;
+  }
+  .artist button {
+    width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px;
+    color: var(--muted); background: none; font: 14px/1 "Segoe UI", sans-serif; cursor: pointer;
+  }
+  .artist button:hover { color: var(--fg); }
+  .preset-new { display: flex; align-items: center; min-height: 40px; }
+  .check { display: flex; align-items: center; gap: 10px; }
 
   /* Color themes */
   .themes { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -350,6 +378,7 @@
   .font-chip.add:hover { color: var(--fg); border-color: var(--fg); }
 
   /* Style options */
+  .hint[hidden] { display: none; }
   .hint { margin: -2px 0 4px; color: var(--muted); font-size: 12px; }
 
   /* Switch */
@@ -414,6 +443,11 @@
   <span class="dot" id="dot"></span>
   <span class="now-title" id="now-title">Waiting for music</span>
   <span class="now-sub" id="now-sub">Start a song</span>
+  <div class="controls" id="controls" hidden>
+    <button data-cmd="prev" title="Previous song" aria-label="Previous song"><svg viewBox="0 0 16 16"><path d="M3 3h2v10H3zM13 3v10L6 8z"/></svg></button>
+    <button data-cmd="play" id="play" title="Pause" aria-label="Pause"><svg viewBox="0 0 16 16"><path id="play-icon" d="M4 3h3v10H4zM9 3h3v10H9z"/></svg></button>
+    <button data-cmd="next" title="Next song" aria-label="Next song"><svg viewBox="0 0 16 16"><path d="M11 3h2v10h-2zM3 3v10l7-5z"/></svg></button>
+  </div>
 </div>
 
 <div class="stage">
@@ -424,7 +458,8 @@
 <main>
   <section>
     <h2>Presets</h2>
-    <p class="hint" id="presets-hint">Save the current look, then switch back to it in one click. Also available from the tray icon menu.</p>
+    <p class="hint" id="presets-hint">Save the current look and switch back to it in one click, here or from the tray menu. Link artists to a preset and it comes on by itself when they play.</p>
+    <p class="hint" id="artist-hint" hidden></p>
     <div class="presets-list" id="presets"></div>
   </section>
 
@@ -654,7 +689,7 @@
     <h2>Position</h2>
     <div class="row">
       <label>On screen</label>
-      <div class="ctl"><button class="preset" id="edit-position">Place it on the desktop…</button></div>
+      <div class="ctl"><button class="font-chip" style="font:13px/1 'Segoe UI',sans-serif" id="edit-position">Place it on the desktop…</button></div>
     </div>
     <div class="row">
       <label for="anchor_x">Horizontal</label>
@@ -697,6 +732,19 @@
       <label for="hide_fullscreen">Hide in fullscreen</label>
       <div class="ctl"><span class="switch"><input type="checkbox" id="hide_fullscreen"><span></span></span></div>
     </div>
+    <div class="row" id="game_mode-row">
+      <label for="game_mode">Game mode</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="game_mode"><span></span></span></div>
+    </div>
+    <p class="hint" id="game-hint"></p>
+    <div class="row">
+      <label for="hotkeys">Music shortcuts</label>
+      <div class="ctl"><span class="switch"><input type="checkbox" id="hotkeys"><span></span></span></div>
+    </div>
+    <div class="row hk-row"><label for="hk_play">Play / pause</label><div class="ctl"><input type="text" class="field key" id="hk_play" readonly></div></div>
+    <div class="row hk-row"><label for="hk_next">Next song</label><div class="ctl"><input type="text" class="field key" id="hk_next" readonly></div></div>
+    <div class="row hk-row"><label for="hk_prev">Previous song</label><div class="ctl"><input type="text" class="field key" id="hk_prev" readonly></div></div>
+    <p class="hint" id="hk-hint"></p>
     <div class="row" id="monitor-row">
       <label>Screen</label>
       <div class="ctl"><div class="seg" data-key="monitor" data-type="int" id="monitor-seg"></div></div>
@@ -759,21 +807,17 @@
       <label for="so_shake">Shake on beats</label>
       <div class="ctl"><span class="switch"><input type="checkbox" id="so_shake"><span></span></span></div>
     </div>
-    <p class="hint">When the music gets really loud, shake the desktop too:</p>
     <div class="row" id="so_shake_wall-row">
-      <label for="so_shake_wall">Wallpaper</label>
+      <label for="so_shake_wall">Wallpaper zoom</label>
       <div class="ctl"><span class="switch"><input type="checkbox" id="so_shake_wall"><span></span></span></div>
     </div>
-    <div class="row" id="so_shake_icons-row">
-      <label for="so_shake_icons">Icons</label>
-      <div class="ctl"><span class="switch"><input type="checkbox" id="so_shake_icons"><span></span></span></div>
-    </div>
+    <p class="hint" id="zoom-hint"></p>
     <div class="row" id="so_desk_thresh-row">
-      <label for="so_desk_thresh">Shake threshold</label>
+      <label for="so_desk_thresh">How often</label>
       <div class="ctl"><input type="range" id="so_desk_thresh" data-opt="desk_thresh" min="0" max="1" step="0.01"><span class="val" data-for="so_desk_thresh"></span></div>
     </div>
     <div class="row" id="so_desk_power-row">
-      <label for="so_desk_power">Shake strength</label>
+      <label for="so_desk_power">Zoom strength</label>
       <div class="ctl"><input type="range" id="so_desk_power" data-opt="desk_power" min="0" max="1" step="0.01"><span class="val" data-for="so_desk_power"></span></div>
     </div>
   </section>
@@ -805,8 +849,9 @@
       dist_order: "sirali", rainbow_speed: 0.3,
       main_alpha: 0.9, show_next: true, next_alpha: 0.42,
       shadow: 0.35, anchor_x: 0.5, anchor_y: 0.8, width: 0.7, offset_ms: 250,
-      song_offsets: {}, paused: "solsun", hide_fullscreen: true, monitor: 0,
-      title_card: true, gap_dots: true, presets: [],
+      song_offsets: {}, paused: "solsun", hide_fullscreen: true, game_mode: false, monitor: 0,
+      title_card: true, gap_dots: true, presets: [], base_look: null,
+      hotkeys: true, hk_play: "Ctrl+Alt+Space", hk_next: "Ctrl+Alt+Right", hk_prev: "Ctrl+Alt+Left",
       color_source: "palette", theme: "none", panel: "none", theme_blur: 0.5, curve: 0,
       show_prev: false, progress_bar: false, cover_card: true,
       layout: "normal", layout_order: "sequence", extra: "none", extra_count: 3, copy_styles: false, karaoke: false, karaoke_pop: 0.5,
@@ -838,7 +883,7 @@
     so_glitch: (v) => (v === 0 ? "Off" : pct(v)),
     so_backdrop: (v) => (v === 0 ? "Off" : pct(v)),
     so_react: (v) => (v === 0 ? "Off" : pct(v)),
-    so_desk_thresh: (v) => (v < 0.34 ? "Often" : v < 0.67 ? "Medium" : "Peaks only"),
+    so_desk_thresh: (v) => (v < 0.34 ? "Often" : v < 0.67 ? "Medium" : "Peaks"),
     so_desk_power: pct,
   };
   // Screen choice when there is more than one.
@@ -886,12 +931,16 @@
 
   // --- Send to Rust (at most once per frame) ---
   let queued = false;
+  const post = (msg) => { if (window.ipc) window.ipc.postMessage(JSON.stringify(msg)); };
+  // `picked`: a whole look was chosen by hand (it replaces the look an artist's preset set aside).
+  let picked = false;
   function send() {
     if (queued) return;
     queued = true;
     requestAnimationFrame(() => {
       queued = false;
-      if (window.ipc) window.ipc.postMessage(JSON.stringify({ type: "update", settings: s }));
+      post({ type: "update", settings: s, picked });
+      picked = false;
     });
   }
   let set = function (key, value) {
@@ -1232,7 +1281,7 @@
   };
 
   // --- Style options (selected style only) ---
-  const opts = () => ({ glow: 0, glow_size: 0.5, scatter: false, copies: 0, copy_styles: false, outline: 0, outline_color: 0, glitch: 0, backdrop: 0, react: 0, shake: false, shake_wall: false, shake_icons: false, desk_thresh: 0.5, desk_power: 0.5, neon_sign: false, ...(s.style_opts || {})[s.style] });
+  const opts = () => ({ glow: 0, glow_size: 0.5, scatter: false, copies: 0, copy_styles: false, outline: 0, outline_color: 0, glitch: 0, backdrop: 0, react: 0, shake: false, shake_wall: false, desk_thresh: 0.5, desk_power: 0.5, neon_sign: false, ...(s.style_opts || {})[s.style] });
   const setOpt = (k, v) => set("style_opts", { ...(s.style_opts || {}), [s.style]: { ...opts(), [k]: v } });
   $("so_shake").addEventListener("change", (e) => setOpt("shake", e.target.checked));
   $("so_neon_sign").addEventListener("change", (e) => setOpt("neon_sign", e.target.checked));
@@ -1265,11 +1314,10 @@
     themesEl.appendChild(b);
   }
   $("so_shake_wall").addEventListener("change", (e) => setOpt("shake_wall", e.target.checked));
-  $("so_shake_icons").addEventListener("change", (e) => setOpt("shake_icons", e.target.checked));
 
   // --- Presets ---
   // Settings unrelated to the look are not saved (same as PRESET_SKIP in src/settings.rs).
-  const PRESET_SKIP = ["presets", "song_offsets", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "monitor", "hide_fullscreen", "offset_ms"];
+  const PRESET_SKIP = ["base_look", "hotkeys", "hk_play", "hk_next", "hk_prev", "presets", "song_offsets", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "monitor", "hide_fullscreen", "game_mode", "offset_ms"];
   const lookOf = (x) => {
     const o = structuredClone(x);
     for (const k of PRESET_SKIP) delete o[k];
@@ -1278,80 +1326,237 @@
   const stable = (v) =>
     Array.isArray(v) ? "[" + v.map(stable).join(",") + "]"
     : v && typeof v === "object" ? "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + stable(v[k])).join(",") + "}"
+    // Numbers come back from the app with a little rounding noise.
+    : typeof v === "number" ? String(Math.round(v * 1e4) / 1e4)
     : JSON.stringify(v);
   const presetsEl = $("presets");
-  let naming = false;
-  function renderPresets() {
+  const EVERYONE = "*"; // same as in src/settings.rs
+  let naming = false; // the name box for a new preset is open
+  let openName = null; // the preset whose details are open
+  const el = (tag, cls, text) => {
+    const x = document.createElement(tag);
+    if (cls) x.className = cls;
+    if (text !== undefined) x.textContent = text;
+    return x;
+  };
+  const same = (a, b) => a.trim().toLocaleLowerCase() === b.trim().toLocaleLowerCase();
+  const sameLook = (data) => stable({ ...lookOf(s), ...data }) === stable(lookOf(s));
+  const setPresets = (list) => set("presets", list);
+  const changePreset = (i, change) => setPresets(s.presets.map((p, k) => (k === i ? { ...p, ...change } : p)));
+  // An artist belongs to one preset: linking takes them from the others.
+  function link(i, artist) {
+    artist = artist.trim();
+    if (!artist) return;
+    setPresets(s.presets.map((p, k) => {
+      const rest = (p.artists || []).filter((a) => !same(a, artist));
+      return { ...p, artists: k === i ? [...rest, artist] : rest };
+    }));
+  }
+  const unlink = (i, artist) => changePreset(i, { artists: s.presets[i].artists.filter((a) => a !== artist) });
+
+  function presetNote(p) {
+    const d = p.data || {};
+    const style = (STYLES.find((x) => x[0] === d.style) || [])[1];
+    const who = (p.artists || []).map((a) => (a === EVERYONE ? "all other artists" : a));
+    return [style, who.length ? "for " + who.join(", ") : ""].filter(Boolean).join(" · ");
+  }
+  let presetsDrawn = "";
+  function renderPresets(fromStatus) {
     const list = s.presets || [];
-    const cur = stable(lookOf(s));
+    const playing = status.title ? status.artist || "" : "";
+    // Redrawn only when something in it changed, so a box being typed in keeps its text.
+    const key = JSON.stringify([list, naming, openName, playing, list.map((p) => sameLook(p.data))]);
+    if (key === presetsDrawn) return;
+    // A song change must not wipe what is being typed; the next update after that redraws.
+    const typing = document.activeElement;
+    if (fromStatus && presetsEl.contains(typing) && typing.matches("input.field")) return;
+    presetsDrawn = key;
     presetsEl.textContent = "";
     list.forEach((p, i) => {
-      const b = document.createElement("button");
-      b.className = "preset";
-      b.dataset.i = i;
-      b.textContent = p.name;
-      b.title = "Apply";
-      b.setAttribute("aria-pressed", String(stable({ ...lookOf(s), ...p.data }) === cur));
-      const x = document.createElement("span");
-      x.className = "x";
-      x.textContent = "×";
-      x.title = "Delete";
-      b.appendChild(x);
-      presetsEl.appendChild(b);
+      const row = el("div", "preset");
+      const head = el("div", "preset-head");
+      const apply = el("button", "preset-apply");
+      apply.setAttribute("aria-pressed", String(sameLook(p.data)));
+      apply.title = "Use this preset";
+      const text = el("span");
+      text.append(el("b", "", p.name), el("small", "", presetNote(p)));
+      apply.append(el("i"), text);
+      apply.addEventListener("click", () => pickLook(p.data));
+      const open = openName === p.name;
+      const edit = el("button", "link", open ? "Done" : "Edit");
+      edit.setAttribute("aria-expanded", String(open));
+      edit.addEventListener("click", () => { openName = open ? null : p.name; naming = false; renderPresets(); });
+      head.append(apply, edit);
+      row.append(head);
+      if (open) row.append(presetBody(p, i, playing));
+      presetsEl.append(row);
     });
     if (naming) {
-      const inp = document.createElement("input");
-      inp.className = "preset-name";
+      const box = el("div", "preset-new");
+      const inp = el("input", "field");
       inp.placeholder = "Name (Enter to save)";
       inp.maxLength = 40;
-      presetsEl.appendChild(inp);
+      box.append(inp);
+      presetsEl.append(box);
       inp.addEventListener("keydown", (e) => {
         if (e.key === "Enter") savePreset(inp.value);
         if (e.key === "Escape") { naming = false; renderPresets(); }
       });
-      inp.addEventListener("blur", () => { if (naming) { naming = false; renderPresets(); } });
+      inp.addEventListener("blur", () => { if (naming && !inp.value.trim()) { naming = false; renderPresets(); } });
       requestAnimationFrame(() => inp.focus());
     } else if (list.length < 40) {
-      const add = document.createElement("button");
-      add.className = "preset add";
-      add.textContent = "+ Save";
-      add.title = "Save the current look";
-      presetsEl.appendChild(add);
+      const box = el("div", "preset-new");
+      const add = el("button", "link", "Save current look as a preset");
+      add.addEventListener("click", () => { naming = true; openName = null; renderPresets(); });
+      box.append(add);
+      presetsEl.append(box);
     }
+  }
+  function presetBody(p, i, playing) {
+    const body = el("div", "preset-body");
+    const name = el("input", "field");
+    name.value = p.name;
+    name.maxLength = 40;
+    name.setAttribute("aria-label", "Preset name");
+    const rename = () => {
+      const n = name.value.trim();
+      const taken = s.presets.some((q, k) => k !== i && same(q.name, n));
+      if (!n || taken) { name.value = p.name; return; }
+      if (n === p.name) return;
+      openName = n;
+      changePreset(i, { name: n });
+    };
+    name.addEventListener("change", rename);
+    name.addEventListener("keydown", (e) => { if (e.key === "Enter") name.blur(); });
+
+    const artists = p.artists || [];
+    const chips = el("div", "artists");
+    for (const a of artists.filter((a) => a !== EVERYONE)) {
+      const c = el("span", "artist", a);
+      const x = el("button", "", "×");
+      x.title = `Unlink ${a}`;
+      x.setAttribute("aria-label", x.title);
+      x.addEventListener("click", () => unlink(i, a));
+      c.append(x);
+      chips.append(c);
+    }
+    const add = el("input", "field");
+    add.classList.add("add-artist");
+    add.placeholder = "Add an artist (Enter)";
+    add.maxLength = 80;
+    add.setAttribute("aria-label", "Add an artist");
+    add.addEventListener("keydown", (e) => { if (e.key !== "Enter") return;
+      link(i, add.value);
+      // Ready for the next one.
+      const again = presetsEl.querySelector("input.add-artist");
+      if (again) again.focus();
+    });
+
+    const others = el("label", "check");
+    const sw = el("span", "switch");
+    const box = el("input");
+    box.type = "checkbox";
+    box.checked = artists.includes(EVERYONE);
+    box.addEventListener("change", () => (box.checked ? link(i, EVERYONE) : unlink(i, EVERYONE)));
+    sw.append(box, el("span"));
+    others.append(sw, "Use for all other artists");
+
+    const acts = el("div", "line");
+    const act = (label, fn) => {
+      const b = el("button", "link", label);
+      b.addEventListener("click", fn);
+      acts.append(b);
+    };
+    if (playing && !artists.some((a) => same(a, playing))) act(`Link ${playing}`, () => link(i, playing));
+    if (!sameLook(p.data)) act("Update to current look", () => changePreset(i, { data: lookOf(s) }));
+    act("Delete", () => { openName = null; setPresets(s.presets.filter((_, k) => k !== i)); });
+    body.append(name, chips, add, others, acts);
+    return body;
+  }
+  function pickLook(data) {
+    s = { ...s, ...structuredClone(data), base_look: null };
+    picked = true;
+    closePicker();
+    render();
+    send();
   }
   function savePreset(name) {
     name = name.trim();
     naming = false;
     if (!name) return renderPresets();
-    const list = (s.presets || []).filter((p) => p.name.toLowerCase() !== name.toLowerCase());
-    const at = (s.presets || []).findIndex((p) => p.name.toLowerCase() === name.toLowerCase());
-    const p = { name, data: lookOf(s) };
-    // Saving under an existing name updates it in place.
-    if (at >= 0) list.splice(at, 0, p);
-    else list.push(p);
-    set("presets", list);
+    const list = [...(s.presets || [])];
+    const at = list.findIndex((p) => same(p.name, name));
+    // Saving under an existing name updates it in place and keeps its artists.
+    if (at >= 0) list[at] = { ...list[at], data: lookOf(s) };
+    else list.push({ name, artists: [], data: lookOf(s) });
+    openName = at >= 0 ? null : name;
+    setPresets(list);
   }
-  presetsEl.addEventListener("mousedown", (e) => {
-    // Keep the clicked button from vanishing when the name box blurs.
-    if (naming && e.target.closest(".preset")) e.preventDefault();
+  function renderArtistHint() {
+    const h = $("artist-hint");
+    h.hidden = !s.base_look;
+    h.textContent = !s.base_look ? ""
+      : sameLook(s.base_look) ? "This artist's preset is on. Your own look is the same as this preset, so nothing will change after this artist. Pick another preset for the rest, or turn on \u201cUse for all other artists\u201d in one."
+      : "This artist's preset is on; your own look comes back after them. To keep changes you make now, open the preset and update it.";
+  }
+
+  // --- Music control ---
+  $("controls").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (b) post({ type: "media", cmd: b.dataset.cmd });
   });
-  presetsEl.addEventListener("click", (e) => {
-    const b = e.target.closest(".preset");
-    if (!b) return;
-    if (b.classList.contains("add")) {
-      naming = true;
-      return renderPresets();
-    }
-    const i = +b.dataset.i;
-    if (e.target.classList.contains("x")) {
-      set("presets", s.presets.filter((_, k) => k !== i));
-      return;
-    }
-    s = { ...s, ...structuredClone(s.presets[i].data) };
-    closePicker();
-    render();
-    send();
-  });
+
+  // --- Shortcuts: click the box, press the keys ---
+  const KEY_NAMES = { 32: "Space", 33: "PageUp", 34: "PageDown", 35: "End", 36: "Home", 37: "Left", 38: "Up", 39: "Right", 40: "Down", 45: "Insert" };
+  function keyName(c) {
+    if (KEY_NAMES[c]) return KEY_NAMES[c];
+    if ((c >= 65 && c <= 90) || (c >= 48 && c <= 57)) return String.fromCharCode(c);
+    if (c >= 96 && c <= 105) return "Num" + (c - 96);
+    if (c >= 112 && c <= 135 && c !== 123) return "F" + (c - 111);
+    return "";
+  }
+  const HK = ["hk_play", "hk_next", "hk_prev"];
+  let capturing = "";
+  for (const id of HK) {
+    const box = $(id);
+    box.addEventListener("focus", () => {
+      capturing = id;
+      post({ type: "hotkeys_pause", on: true });
+      renderHotkeys();
+    });
+    box.addEventListener("blur", () => {
+      capturing = "";
+      post({ type: "hotkeys_pause", on: false });
+      renderHotkeys();
+    });
+    box.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") return;
+      e.preventDefault();
+      if (e.key === "Escape") return box.blur();
+      if (e.key === "Backspace" || e.key === "Delete") { set(id, ""); return box.blur(); }
+      const key = keyName(e.keyCode);
+      if (!key || !(e.ctrlKey || e.altKey)) return;
+      const combo = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", key].filter(Boolean).join("+");
+      // One combination, one job: it moves here from wherever it was.
+      for (const other of HK) if (other !== id && s[other] === combo) s[other] = "";
+      set(id, combo);
+      box.blur();
+    });
+  }
+  function renderHotkeys() {
+    const failed = (s.hotkeys && status.hk_failed) || [];
+    $("hotkeys").checked = !!s.hotkeys;
+    for (const row of document.querySelectorAll(".hk-row")) row.classList.toggle("off", !s.hotkeys);
+    for (const id of HK) $(id).value = capturing === id ? "Press the keys" : (s[id] || "None").replaceAll("+", " + ");
+    const names = { hk_play: "Play / pause", hk_next: "Next song", hk_prev: "Previous song" };
+    $("hk-hint").textContent = capturing ? "Use Ctrl or Alt with another key. Delete clears it, Esc cancels."
+      : !s.hotkeys ? ""
+      : status.hk_blocked ? `Shortcuts are off while ${status.hk_blocked} is running.`
+      : failed.length ? `Another program already uses the keys for: ${failed.map((k) => names[k]).join(", ")}. Pick different ones.`
+      : "They work with any program in front.";
+    $("hk-hint").hidden = !$("hk-hint").textContent;
+  }
+
   $("outline-seg").addEventListener("click", (e) => {
     const b = e.target.closest("button");
     if (b) setOpt("outline_color", parseInt(b.value, 10));
@@ -1375,7 +1580,7 @@
 
   // --- Switches ---
   $("show_next").addEventListener("change", (e) => set("show_next", e.target.checked));
-  for (const k of ["title_card", "gap_dots", "hide_fullscreen", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "cover_card", "show_prev", "progress_bar", "karaoke", "copy_styles"]) {
+  for (const k of ["title_card", "gap_dots", "hide_fullscreen", "game_mode", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "cover_card", "show_prev", "progress_bar", "karaoke", "copy_styles", "hotkeys"]) {
     $(k).addEventListener("change", (e) => set(k, e.target.checked));
   }
 
@@ -1387,7 +1592,8 @@
   // --- Reset ---
   $("reset").addEventListener("click", () => {
     // Presets and per-song offsets are kept.
-    s = { ...structuredClone(init.defaults), presets: s.presets || [], song_offsets: s.song_offsets || {} };
+    s = { ...structuredClone(init.defaults), presets: s.presets || [], song_offsets: s.song_offsets || {}, base_look: null };
+    picked = true;
     closePicker();
     render();
     send();
@@ -1400,10 +1606,12 @@
     none: "No lyrics found for this song",
     instrumental: "Instrumental",
   };
+  let gameBlocked = "";
   window.onStatus = (st) => {
-    // A preset was picked from the tray menu.
+    // Changed outside this window: a preset from the tray menu, an artist's preset, game mode.
     if (st.apply_settings) {
       s = st.apply_settings;
+      gameBlocked = st.game_blocked || "";
       closePicker();
       render();
       return;
@@ -1416,6 +1624,16 @@
     if (has && !st.playing) sub += " · paused";
     if (has && LYRIC_STATE[st.lyrics]) sub += " · " + LYRIC_STATE[st.lyrics];
     $("now-sub").textContent = sub;
+    $("controls").hidden = !has;
+    const label = st.playing ? "Pause" : "Play";
+    if ($("play").title !== label) {
+      $("play").title = label;
+      $("play").setAttribute("aria-label", label);
+      $("play-icon").setAttribute("d", st.playing ? "M4 3h3v10H4zM9 3h3v10H9z" : "M4 3v10l9-5z");
+    }
+    renderPresets(true);
+    renderHotkeys();
+    renderZoom();
     renderSongOffset();
     renderPreview();
   };
@@ -1571,7 +1789,10 @@
     for (const r of document.querySelectorAll(".font-row")) r.hidden = !r.dataset.modes.split(" ").includes(s.font_mode);
     renderFontPalette();
     $("show_next").checked = s.show_next;
-    for (const k of ["title_card", "gap_dots", "hide_fullscreen", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "cover_card", "show_prev", "progress_bar", "karaoke", "copy_styles"]) $(k).checked = !!s[k];
+    for (const k of ["title_card", "gap_dots", "hide_fullscreen", "game_mode", "src_spotify", "src_apple", "src_ytmusic", "src_browser", "cover_card", "show_prev", "progress_bar", "karaoke", "copy_styles"]) $(k).checked = !!s[k];
+    if (s.game_mode) gameBlocked = "";
+    $("game-hint").textContent = gameBlocked ? `Game mode is off: ${gameBlocked} is running.`
+      : "Lyrics show above a windowed or borderless game, not one in exclusive fullscreen. Never available while Valorant, League of Legends or the Riot Client is running.";
     $("karaoke_pop-row").classList.toggle("off", !s.karaoke);
     const spread = s.layout !== "normal";
     const composed = spread && s.layout !== "scattered";
@@ -1589,6 +1810,8 @@
     $("cover_card-row").classList.toggle("off", !s.title_card);
     $("theme_blur-row").classList.toggle("off", s.theme === "none" && s.panel === "none");
     $("so_neon_sign").checked = !!o.neon_sign;
+    // A panel already darkens the same spot (there is none in the scattered layouts).
+    $("so_backdrop-row").classList.toggle("off", s.panel !== "none" && !spread);
     $("neon-sign-row").classList.toggle("off", o.glow === 0);
     const own = s.color_source === "palette";
     $("themes-row").hidden = !own;
@@ -1602,15 +1825,23 @@
     for (const b of $("outline-seg").children) b.setAttribute("aria-pressed", String(b.value === String(o.outline_color)));
     $("so_shake").checked = !!o.shake;
     $("so_shake-row").classList.toggle("off", o.react === 0);
-    $("so_shake_wall").checked = !!o.shake_wall;
-    $("so_shake_icons").checked = !!o.shake_icons;
-    $("so_shake_wall-row").classList.toggle("off", o.react === 0);
-    $("so_shake_icons-row").classList.toggle("off", o.react === 0);
-    for (const r of ["so_desk_thresh-row", "so_desk_power-row"]) $(r).classList.toggle("off", o.react === 0 || !(o.shake_wall || o.shake_icons));
+    renderZoom();
+    renderHotkeys();
+    renderArtistHint();
     renderPresets();
     renderSongOffset();
     $("next-row").classList.toggle("off", !s.show_next);
     renderPreview();
+  }
+
+  function renderZoom() {
+    const o = opts();
+    const app = status.wallpaper_app;
+    $("so_shake_wall").checked = !!o.shake_wall && !app;
+    $("so_shake_wall-row").classList.toggle("off", o.react === 0 || !!app);
+    for (const r of ["so_desk_thresh-row", "so_desk_power-row"]) $(r).classList.toggle("off", o.react === 0 || !o.shake_wall || !!app);
+    $("zoom-hint").textContent = app ? `Not available: ${app} is drawing the wallpaper.`
+      : "Your wallpaper jumps a little closer on loud beats. Needs \u201cReact to sound\u201d.";
   }
 
   render();

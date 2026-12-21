@@ -118,11 +118,13 @@ impl Client {
 pub fn fetch_in_child(artist: &str, title: &str, album: &str, duration_ms: Option<i64>) -> Lyrics {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // Never in the way of a game or anything else in front.
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
     let Ok(exe) = std::env::current_exe() else { return Lyrics::NotFound };
     let out = std::process::Command::new(exe)
         .arg("--fetch")
         .args([artist, title, album, &duration_ms.unwrap_or(-1).to_string()])
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output();

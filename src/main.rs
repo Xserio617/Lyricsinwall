@@ -7,6 +7,8 @@
 mod audio;
 mod desktop;
 mod editor;
+mod game;
+mod hotkeys;
 mod lyrics;
 mod media;
 mod overlay;
@@ -15,6 +17,8 @@ mod settings;
 mod settings_window;
 mod snapshot;
 mod styles;
+mod wallzoom;
+mod watch;
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
@@ -31,7 +35,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use lyrics::{Line, Lyrics};
-use media::Shared;
+use media::{Cmd, Shared};
 use overlay::Overlay;
 use settings::Settings;
 use settings_window::{find, read_copydata, send_copydata, COPY_STATUS, COPY_UPDATE};
@@ -47,6 +51,10 @@ const ID_EDIT: usize = 5;
 const ID_TOGGLE: usize = 1;
 const ID_AUTOSTART: usize = 2;
 const ID_QUIT: usize = 3;
+const ID_GAME: usize = 6;
+const ID_PLAY: usize = 7;
+const ID_NEXT: usize = 8;
+const ID_PREV: usize = 9;
 /// Presets menu: ID_PRESET + index.
 const ID_PRESET: usize = 100;
 const TIMER_ID: usize = 1;
@@ -57,15 +65,22 @@ const OLD_RUN_VALUE: PCWSTR = w!("SpotifyLyricsOverlay");
 
 struct App {
     shared: Arc<Mutex<Shared>>,
+    /// Commands for the music player.
+    player: std::sync::mpsc::Sender<Cmd>,
+    hotkeys: hotkeys::Hotkeys,
+    /// The linked preset that was last switched to by itself (inner None: no preset linked).
+    linked: Option<Option<String>>,
     /// Sound reaction meter (listens only while on).
     meter: Arc<audio::Meter>,
-    /// Desktop shake (wallpaper and icons).
-    desk: desktop::Shaker,
+    /// The wallpaper zoom on beats.
+    zoom: wallzoom::WallZoom,
     /// Copy of the wallpaper for glass panels and automatic colors (only while needed).
     wall: desktop::WallSampler,
-    /// When the last desktop shake started, and the previous beat value.
-    desk_kick: Option<Instant>,
+    /// When the last zoom started, and the previous beat value.
+    kick: Option<Instant>,
     last_beat: f32,
+    /// How long a frame takes lately (ms).
+    cost: f32,
     overlay: Option<Overlay>,
     /// Animation clock (for continuous motion).
     started: Instant,
@@ -88,6 +103,11 @@ struct App {
     /// Whether a fullscreen app is in front on the lyrics screen (last check).
     fullscreen: bool,
     fullscreen_checked: Instant,
+    /// Last look at the window in front and at the process list, for game mode.
+    game_checked: Option<Instant>,
+    game_scanned: Option<Instant>,
+    /// The settings window must be told that the settings changed: what blocks game mode, or "".
+    game_note: Option<&'static str>,
     last_tick: Instant,
 }
 
@@ -111,8 +131,11 @@ fn main() -> windows::core::Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--snapshot-editor") {
         return snapshot::run_editor(args.get(i + 1).map(String::as_str).unwrap_or("snapshots"));
     }
+    if let Some(i) = args.iter().position(|a| a == "--bench") {
+        return snapshot::bench(args.get(i + 1).map(String::as_str), args.get(i + 2).map(String::as_str));
+    }
     if let Some(i) = args.iter().position(|a| a == "--snapshot-wall") {
-        return snapshot::run_on_wallpaper(args.get(i + 1).map(String::as_str).unwrap_or("snapshots"));
+        return snapshot::run_on_wallpaper(args.get(i + 1).map(String::as_str).unwrap_or("snapshots"), args.iter().any(|a| a == "--still"));
     }
     unsafe {
         // Single instance.
@@ -129,7 +152,8 @@ fn main() -> windows::core::Result<()> {
         migrate_autostart();
 
         let shared = Arc::new(Mutex::new(Shared::new()));
-        media::spawn(shared.clone());
+        let player = media::spawn(shared.clone());
+        watch::spawn();
         let meter = audio::Meter::new();
         audio::spawn(meter.clone());
 
@@ -159,16 +183,21 @@ fn main() -> windows::core::Result<()> {
             None,
         )?;
 
+        desktop::restore_icons();
         let settings = Settings::load();
         shared.lock().unwrap().allowed = settings.sources();
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
                 shared,
+                player,
+                hotkeys: Default::default(),
+                linked: None,
                 meter,
-                desk: desktop::Shaker::new(),
+                zoom: wallzoom::WallZoom::default(),
                 wall: desktop::WallSampler::default(),
-                desk_kick: None,
+                kick: None,
                 last_beat: 0.0,
+                cost: 0.0,
                 overlay: Overlay::new(hwnd, &settings).ok(),
                 hwnd,
                 settings,
@@ -182,6 +211,9 @@ fn main() -> windows::core::Result<()> {
                 paused_at: None,
                 fullscreen: false,
                 fullscreen_checked: Instant::now(),
+                game_checked: None,
+                game_scanned: None,
+                game_note: None,
                 last_tick: Instant::now(),
                 visible: true,
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
@@ -222,14 +254,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     tick(g.as_mut()?)
                 });
                 // Outside the borrow, so messages arriving during dispatch can reach APP.
+                send_game_note(hwnd);
                 if let Some((to, json)) = out {
                     send_copydata(to, hwnd, COPY_STATUS, &json);
                 }
                 save_if_dirty(false);
                 LRESULT(0)
             }
-            // Stay at desktop level: never rise above any window.
-            WM_WINDOWPOSCHANGING if !editor::is_open() => {
+            // Stay at desktop level: never rise above any window (except in game mode).
+            WM_WINDOWPOSCHANGING if !editor::is_open() && !game::raised() => {
                 let pos = &mut *(lp.0 as *mut WINDOWPOS);
                 pos.hwndInsertAfter = HWND_BOTTOM;
                 pos.flags &= !SWP_NOZORDER;
@@ -240,6 +273,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if let Some(app) = a.borrow_mut().as_mut() {
                         // The wallpaper may have changed too.
                         app.wall.invalidate();
+                        app.zoom.invalidate();
                         rebuild_overlay(app);
                     }
                 });
@@ -261,16 +295,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(1)
             }
+            WM_HOTKEY => {
+                // Checked again here: the last look may be a few seconds old.
+                if let Some(cmd) = hotkeys::command(wp.0).filter(|_| game::blocked_by().is_none()) {
+                    send_command(cmd);
+                }
+                LRESULT(0)
+            }
             WM_OPEN_SETTINGS => {
                 open_settings();
                 LRESULT(0)
             }
             WM_DESTROY => {
-                // Never leave the desktop shifted.
+                // Leave the desktop as it was.
                 APP.with(|a| {
                     if let Ok(mut g) = a.try_borrow_mut() {
                         if let Some(app) = g.as_mut() {
-                            app.desk.close();
+                            app.zoom.close();
+                            app.hotkeys.release(hwnd);
                         }
                     }
                 });
@@ -278,14 +320,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             _ => {
-                let tc = APP.with(|a| a.borrow().as_ref().map(|a| a.taskbar_created).unwrap_or(0));
+                let tc = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|a| a.taskbar_created)).unwrap_or(0));
                 if tc != 0 && msg == tc {
                     // Explorer restarted: put the tray icon back and rebuild the wallpaper layer.
                     add_tray_icon(hwnd);
                     APP.with(|a| {
                         if let Ok(mut g) = a.try_borrow_mut() {
                             if let Some(app) = g.as_mut() {
-                                app.desk.explorer_restarted();
+                                app.zoom.invalidate();
                             }
                         }
                     });
@@ -319,8 +361,117 @@ fn target_lines(st: &Shared, s: &Settings) -> (String, String) {
     }
 }
 
+/// Game mode: raises the lyrics while a game or fullscreen app is in front, and turns itself off when
+/// a blocked program is running. The process list is always read right before raising.
+fn game_tick(app: &mut App) {
+    if !app.settings.game_mode {
+        if game::raised() {
+            lower(app);
+        }
+        return;
+    }
+    if app.game_checked.is_some_and(|t| t.elapsed().as_millis() < 400) {
+        return;
+    }
+    app.game_checked = Some(Instant::now());
+    let front = app.visible && app.overlay.as_ref().is_some_and(|ov| game::in_front(ov.monitor));
+    // With nothing to raise, now and then is enough (reading the list takes a few ms).
+    if !front && !game::raised() && app.game_scanned.is_some_and(|t| t.elapsed().as_secs() < 3) {
+        return;
+    }
+    app.game_scanned = app.game_checked;
+    if let Some(by) = game::blocked_by() {
+        app.settings.game_mode = false;
+        app.dirty_since = Some(Instant::now());
+        app.game_note = Some(by);
+        lower(app);
+        return;
+    }
+    if editor::is_open() {
+        return;
+    }
+    if front {
+        // Again on every check: the game may have come up above them.
+        game::set_raised(true);
+        if let Some(ov) = &app.overlay {
+            ov.place();
+        }
+    } else if game::raised() {
+        lower(app);
+    }
+}
+
+/// Back to desktop level.
+fn lower(app: &App) {
+    game::set_raised(false);
+    match &app.overlay {
+        Some(ov) => ov.place(),
+        None => game::place(app.hwnd),
+    }
+}
+
+/// Tells the settings window (if open) that the settings changed outside of it.
+fn send_game_note(hwnd: HWND) {
+    let json = APP.with(|a| {
+        let mut g = a.try_borrow_mut().ok()?;
+        let app = g.as_mut()?;
+        let by = app.game_note.take()?;
+        Some(serde_json::json!({ "apply_settings": app.settings, "game_blocked": by }).to_string())
+    });
+    if let (Some(json), Some(win)) = (json, find(settings_window::CLASS)) {
+        send_copydata(win, hwnd, COPY_STATUS, &json);
+    }
+}
+
+fn send_command(cmd: Cmd) {
+    APP.with(|a| {
+        if let Ok(g) = a.try_borrow() {
+            if let Some(app) = g.as_ref() {
+                let _ = app.player.send(cmd);
+            }
+        }
+    });
+}
+
+/// Switches to the preset linked to the playing artist, and back to the user's own look after.
+/// Acts only when the linked preset changes, so a look picked by hand stays until then.
+fn artist_tick(app: &mut App) {
+    if editor::is_open() {
+        return;
+    }
+    let artist = match &app.shared.lock().unwrap().track {
+        Some(t) => t.artist.clone(),
+        None => return,
+    };
+    let found = app.settings.preset_for(&artist).map(|(p, others)| (p.clone(), others));
+    let name = found.as_ref().map(|(p, _)| p.name.clone());
+    if app.linked.as_ref() == Some(&name) {
+        return;
+    }
+    let first = app.linked.replace(name).is_none();
+    let s = &app.settings;
+    let new = match (found, s.base_look.clone()) {
+        // Just started, with the look the user left it with.
+        (Some((_, true)), None) if first => return,
+        (Some((p, true)), _) => Settings { base_look: None, ..s.with_preset(&p) },
+        (Some((p, false)), base) => Settings { base_look: base.or_else(|| Some(s.look())), ..s.with_preset(&p) },
+        (None, Some(b)) => {
+            let own = settings::Preset { data: b, ..Default::default() };
+            Settings { base_look: None, ..s.with_preset(&own) }
+        }
+        (None, None) => return,
+    };
+    app.game_note = Some("");
+    apply_settings(app, new);
+}
+
 /// Advances one frame. Returns the status for the settings window, if any.
 fn tick(app: &mut App) -> Option<(HWND, String)> {
+    let begun = Instant::now();
+    game_tick(app);
+    artist_tick(app);
+    let seen = watch::seen();
+    app.hotkeys.update(app.hwnd, &app.settings, seen.blocked.is_none());
     let mut outgoing = None;
     let (lines, song_ms, seed, card, playing, cover, progress) = {
         let st = app.shared.lock().unwrap();
@@ -330,9 +481,11 @@ fn tick(app: &mut App) -> Option<(HWND, String)> {
             if win != app.status_target {
                 app.status_target = win;
                 app.last_status.clear();
+                // Closed while waiting for a key press.
+                app.hotkeys.paused = false;
             }
             if let Some(win) = win {
-                let json = status_json(&st, &app.settings);
+                let json = status_json(&st, &app.settings, &app.hotkeys, seen);
                 if json != app.last_status {
                     app.last_status = json.clone();
                     outgoing = Some((win, json));
@@ -390,7 +543,7 @@ fn tick(app: &mut App) -> Option<(HWND, String)> {
     let paused_for = app.paused_at.map_or(0.0, |t| t.elapsed().as_secs_f32());
     let target = if editing {
         1.0
-    } else if app.fullscreen {
+    } else if app.fullscreen && !game::raised() {
         0.0
     } else if paused_for > 2.0 {
         match s.paused.as_str() {
@@ -410,7 +563,7 @@ fn tick(app: &mut App) -> Option<(HWND, String)> {
     let has_cover = cover.is_some();
     ov.set_cover(cover);
     let want_wall = ov.wants_wall() && app.fade > 0.0;
-    ov.set_wall(app.wall.poll(want_wall, !app.desk.active()));
+    ov.set_wall(app.wall.poll(want_wall, !(game::raised() && app.wall.has_copy())));
     app.meter.enabled.store(s.style_opts().react > 0.0 && playing && app.fade > 0.0, std::sync::atomic::Ordering::Relaxed);
     let ctx = styles::Ctx {
         lines: &lines,
@@ -428,40 +581,16 @@ fn tick(app: &mut App) -> Option<(HWND, String)> {
     let au = ctx.audio;
     let mut out = styles::frame(&ctx, ov);
 
-    // Desktop shake: on beats where the sound rises clearly above the last seconds' average.
+    // Wallpaper zoom: on beats where the sound rises clearly above the last seconds' average.
     let o = s.style_opts();
-    let desk_on = o.react > 0.0 && (o.shake_wall || o.shake_icons) && playing && app.fade > 0.5 && !app.fullscreen;
+    let zoom_on = o.react > 0.0 && o.shake_wall && playing && app.fade > 0.5 && !app.fullscreen && !game::raised();
+    app.zoom.update(zoom_on);
     let onset = au.beat > app.last_beat + 0.05;
     app.last_beat = au.beat;
-    if desk_on && onset {
-        desktop::debug_log(&format!("beat: loud {:.2} threshold {:.2}", au.loud, 1.15 + o.desk_thresh * 0.9));
+    if zoom_on && onset && au.loud > 1.15 + o.desk_thresh * 0.9 && app.kick.is_none_or(|t| t.elapsed().as_millis() > 220) {
+        app.kick = Some(now);
+        app.zoom.kick((0.02 + 0.08 * o.desk_power) * o.react.max(0.5));
     }
-    if desk_on && onset && au.loud > 1.15 + o.desk_thresh * 0.9 && app.desk_kick.is_none_or(|t| t.elapsed().as_millis() > 220) {
-        app.desk_kick = Some(now);
-    }
-    let shaking = match app.desk_kick {
-        Some(t) if desk_on && t.elapsed().as_secs_f32() < 0.32 => {
-            let e = t.elapsed().as_secs_f32();
-            let amp = ov.scale * (4.0 + 14.0 * o.desk_power) * o.react.max(0.3) * (-e / 0.09).exp();
-            // A new direction every ~35 ms.
-            // A different direction sequence on each beat (based on when it hit).
-            let step = ((e / 0.035) as u64) ^ (t.duration_since(app.started).as_millis() as u64).wrapping_mul(0x9e37_79b9);
-            let dir = |salt: u64| {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (step, salt, seed).hash(&mut h);
-                let v = h.finish();
-                (((v & 0xffff) as f32 / 65535.0 - 0.5) * 2.0 * amp).round() as i32
-            };
-            let wall = if o.shake_wall { (dir(1), dir(2)) } else { (0, 0) };
-            let icons = if o.shake_icons { (dir(3), dir(4)) } else { (0, 0) };
-            app.desk.shake(wall, icons);
-            true
-        }
-        _ => {
-            app.desk.shake((0, 0), (0, 0));
-            false
-        }
-    };
     if app.fade < 0.01 {
         out.blocks.clear();
         out.shapes.clear();
@@ -477,13 +606,18 @@ fn tick(app: &mut App) -> Option<(HWND, String)> {
     let _ = ov.draw(&out.blocks, &out.shapes, wall);
 
     // ~60 fps while animating, ~30 if only colors flow, otherwise an occasional check.
-    let want = if out.animating || fading || shaking || app.desk.active() {
+    let want = if out.animating || fading {
         16
     } else if ov.animates() && !out.blocks.is_empty() {
         33
     } else {
         100
     };
+    // Above a game, half the frames are enough: the game needs the time more.
+    let want = if game::raised() { want.max(33) } else { want };
+    // A very heavy look gets fewer frames instead of a whole processor core.
+    app.cost += (begun.elapsed().as_secs_f32() * 1000.0 - app.cost) * 0.1;
+    let want = want.max(((app.cost * 1.4 / 8.0).ceil() * 8.0) as u32);
     if want != app.interval {
         app.interval = want;
         unsafe {
@@ -533,7 +667,20 @@ fn toggle(hwnd: HWND) {
             unsafe {
                 let _ = ShowWindow(hwnd, if app.visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
+            // Nothing is drawn while hidden: the wallpaper copy goes too.
+            app.zoom.close();
         }
+    });
+}
+
+fn toggle_game_mode() {
+    APP.with(|a| {
+        let Ok(mut g) = a.try_borrow_mut() else { return };
+        let Some(app) = g.as_mut() else { return };
+        let mut new = app.settings.clone();
+        new.game_mode = !new.game_mode;
+        app.game_note = Some("");
+        apply_settings(app, new);
     });
 }
 
@@ -560,7 +707,26 @@ fn show_menu(hwnd: HWND) {
                 let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Presets"));
             }
         }
+        // The player's controls, while there is one.
+        let playing = APP.with(|a| {
+            a.borrow().as_ref().and_then(|a| {
+                let st = a.shared.lock().unwrap();
+                st.track.as_ref().map(|_| st.playing)
+            })
+        });
+        if let Some(playing) = playing {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(menu, MF_STRING, ID_PLAY, if playing { w!("Pause") } else { w!("Play") });
+            let _ = AppendMenuW(menu, MF_STRING, ID_NEXT, w!("Next song"));
+            let _ = AppendMenuW(menu, MF_STRING, ID_PREV, w!("Previous song"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
         let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, if visible { w!("Hide") } else { w!("Show") });
+        let (on, blocked) = (APP.with(|a| a.borrow().as_ref().is_some_and(|a| a.settings.game_mode)), game::blocked_by());
+        let _ = match blocked {
+            Some(by) => AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_GAME, &windows::core::HSTRING::from(format!("Game mode (blocked by {by})"))),
+            None => AppendMenuW(menu, MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED }, ID_GAME, w!("Game mode")),
+        };
         let auto = if autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | auto, ID_AUTOSTART, w!("Start with Windows"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -585,6 +751,10 @@ fn show_menu(hwnd: HWND) {
             ID_SETTINGS => open_settings(),
             ID_EDIT => open_editor(),
             ID_TOGGLE => toggle(hwnd),
+            ID_GAME => toggle_game_mode(),
+            ID_PLAY => send_command(Cmd::PlayPause),
+            ID_NEXT => send_command(Cmd::Next),
+            ID_PREV => send_command(Cmd::Previous),
             ID_AUTOSTART => set_autostart(!autostart_enabled()),
             ID_QUIT => {
                 let _ = DestroyWindow(hwnd);
@@ -652,7 +822,7 @@ fn rebuild_overlay(app: &mut App) {
     tick(app);
 }
 
-fn status_json(st: &Shared, s: &Settings) -> String {
+fn status_json(st: &Shared, s: &Settings, hk: &hotkeys::Hotkeys, seen: watch::Seen) -> String {
     let (line, next) = target_lines(st, s);
     let lyrics = match &st.lyrics {
         Lyrics::Loading => "loading",
@@ -669,6 +839,9 @@ fn status_json(st: &Shared, s: &Settings) -> String {
         "lyrics": lyrics,
         "line": line,
         "next": next,
+        "hk_failed": hk.failed,
+        "hk_blocked": seen.blocked,
+        "wallpaper_app": seen.wallpaper,
     })
     .to_string()
 }
@@ -762,23 +935,40 @@ fn set_position(p: editor::Pos, finished: bool) {
     if finished {
         save_if_dirty(true);
         // Back to desktop level.
-        if let Some(h) = APP.with(|a| a.borrow().as_ref().map(|a| a.hwnd)) {
-            unsafe {
-                let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        APP.with(|a| {
+            if let Some(app) = a.borrow().as_ref() {
+                lower(app);
             }
-        }
+        });
     }
     if let Some((win, from, json)) = msg {
         send_copydata(win, from, COPY_STATUS, &json);
     }
 }
 
-/// Message from the page: {"type":"update","settings":{...}} or {"type":"edit_position"}
+/// Message from the page: {"type":"update","settings":{...}}, {"type":"edit_position"},
+/// {"type":"media","cmd":"next"} or {"type":"hotkeys_pause","on":true}
 pub fn on_settings_message(body: &str) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else { return };
     if v.get("type").and_then(|t| t.as_str()) == Some("edit_position") {
         open_editor();
+        return;
+    }
+    if v.get("type").and_then(|t| t.as_str()) == Some("media") {
+        if let Some(cmd) = v.get("cmd").and_then(|c| c.as_str()).and_then(Cmd::from_name) {
+            send_command(cmd);
+        }
+        return;
+    }
+    if v.get("type").and_then(|t| t.as_str()) == Some("hotkeys_pause") {
+        APP.with(|a| {
+            if let Ok(mut g) = a.try_borrow_mut() {
+                if let Some(app) = g.as_mut() {
+                    app.hotkeys.paused = v.get("on").and_then(|o| o.as_bool()).unwrap_or(false);
+                    app.hotkeys.update(app.hwnd, &app.settings, watch::seen().blocked.is_none());
+                }
+            }
+        });
         return;
     }
     if v.get("type").and_then(|t| t.as_str()) != Some("update") {
@@ -790,10 +980,22 @@ pub fn on_settings_message(body: &str) {
     else {
         return;
     };
-    let new = new.sanitized();
+    let mut new = new.sanitized();
     APP.with(|a| {
         let Ok(mut g) = a.try_borrow_mut() else { return };
         let Some(app) = g.as_mut() else { return };
+        // The look to go back to is kept here; only picking a look by hand drops it.
+        let picked = v.get("picked").and_then(|p| p.as_bool()).unwrap_or(false);
+        new.base_look = if picked { None } else { app.settings.base_look.clone() };
+        // A renamed preset is still the same one: not a reason to switch again.
+        if let Some(Some(name)) = &mut app.linked {
+            let old = &app.settings.presets;
+            if old.len() == new.presets.len() && !new.presets.iter().any(|p| p.name == *name) {
+                if let Some(i) = old.iter().position(|p| p.name == *name) {
+                    *name = new.presets[i].name.clone();
+                }
+            }
+        }
         apply_settings(app, new);
     });
 }
@@ -804,7 +1006,8 @@ fn apply_preset(hwnd: HWND, i: usize) {
         let Ok(mut g) = a.try_borrow_mut() else { return };
         let Some(app) = g.as_mut() else { return };
         let Some(p) = app.settings.presets.get(i).cloned() else { return };
-        let new = app.settings.with_preset(&p);
+        // Picked by hand: this is the user's own look now.
+        let new = Settings { base_look: None, ..app.settings.with_preset(&p) };
         apply_settings(app, new);
         if let Some(win) = find(settings_window::CLASS) {
             let json = serde_json::json!({ "apply_settings": app.settings }).to_string();
@@ -813,7 +1016,14 @@ fn apply_preset(hwnd: HWND, i: usize) {
     });
 }
 
-fn apply_settings(app: &mut App, new: Settings) {
+fn apply_settings(app: &mut App, mut new: Settings) {
+    // Every way of turning game mode on ends up here.
+    if new.game_mode && !app.settings.game_mode {
+        if let Some(by) = game::blocked_by() {
+            new.game_mode = false;
+            app.game_note = Some(by);
+        }
+    }
     {
         if new == app.settings {
             return;

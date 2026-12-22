@@ -16,6 +16,19 @@ A small Windows tool written in Rust that writes the **synced lyrics** of the so
 - With several monitors you choose which one shows the lyrics.
 - A single ~1.3 MB exe, a few MB of private memory, ~0 CPU when idle with still styles.
 
+## Contents
+
+- [How it works](#how-it-works)
+- [Styles](#styles)
+- [Building](#building)
+- [Game mode](#game-mode)
+- [Music shortcuts](#music-shortcuts)
+- [Presets](#presets)
+- [Settings](#settings)
+- [Known limits](#known-limits)
+- [Tests](#tests)
+- [License](#license)
+
 ## How it works
 
 1. **Playing song:** title, artist, duration and position are read from the Windows media session (Global System Media Transport Controls). The Spotify, Apple Music and YouTube Music apps and browsers (YouTube, YouTube Music) are supported; each can be turned off in the settings. With several sessions, the one playing (and the one shown before) wins. Browser title decorations such as "(Official Video)" or "| Channel" are stripped and "Artist - Song" is split.
